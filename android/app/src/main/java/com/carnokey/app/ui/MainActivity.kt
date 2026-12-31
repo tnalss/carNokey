@@ -131,6 +131,7 @@ class MainActivity : ComponentActivity() {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as AutoKeyForegroundService.LocalBinder
             bleManagerState = binder.getBleManager()
+            bleManagerState?.boostScanIfDisconnected()
             serviceBound = true
         }
 
@@ -177,6 +178,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        bleManagerState?.boostScanIfDisconnected()
     }
 
     override fun onDestroy() {

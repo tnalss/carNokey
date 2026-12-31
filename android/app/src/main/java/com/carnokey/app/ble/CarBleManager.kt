@@ -88,7 +88,7 @@ class CarBleManager(private val context: Context) {
             val activeGatt = gatt
             if (activeGatt != null && _uiState.value.connected) {
                 activeGatt.readRemoteRssi()
-                mainHandler.postDelayed(this, 1000L)
+                mainHandler.postDelayed(this, RSSI_POLL_INTERVAL_MS)
             }
         }
     }
@@ -96,6 +96,12 @@ class CarBleManager(private val context: Context) {
     private val rescanRunnable = Runnable {
         if (!_uiState.value.connected && gatt == null) {
             startScan(forceRestart = true)
+        }
+    }
+
+    private val boostTimeoutRunnable = Runnable {
+        if (!_uiState.value.connected && _uiState.value.scanning) {
+            startScan(forceRestart = true, highPower = false)
         }
     }
 
@@ -117,6 +123,7 @@ class CarBleManager(private val context: Context) {
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             mainHandler.removeCallbacks(rescanRunnable)
+            mainHandler.removeCallbacks(boostTimeoutRunnable)
             stopScan()
             closeGattLocked()
             _uiState.update { it.copy(statusText = "연결 중") }
@@ -199,7 +206,7 @@ class CarBleManager(private val context: Context) {
                 _uiState.update { it.copy(statusText = "연결됨") }
                 enableNextNotification(g)
                 mainHandler.removeCallbacks(rssiPollRunnable)
-                mainHandler.postDelayed(rssiPollRunnable, 1000L)
+                mainHandler.postDelayed(rssiPollRunnable, RSSI_POLL_INTERVAL_MS)
             }
         }
 
@@ -350,6 +357,7 @@ class CarBleManager(private val context: Context) {
 
     fun startScan(forceRestart: Boolean = false, highPower: Boolean = false) {
         mainHandler.removeCallbacks(rescanRunnable)
+        mainHandler.removeCallbacks(boostTimeoutRunnable)
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null) {
             _uiState.update { it.copy(scanning = false, statusText = "블루투스 꺼짐") }
@@ -367,7 +375,7 @@ class CarBleManager(private val context: Context) {
         val scanMode = if (highPower) {
             ScanSettings.SCAN_MODE_LOW_LATENCY
         } else {
-            ScanSettings.SCAN_MODE_BALANCED
+            ScanSettings.SCAN_MODE_LOW_POWER
         }
         val settings = ScanSettings.Builder()
             .setScanMode(scanMode)
@@ -376,9 +384,18 @@ class CarBleManager(private val context: Context) {
         _uiState.update { it.copy(scanning = true, statusText = "검색 중") }
         try {
             scanner.startScan(listOf(filter), settings, scanCallback)
+            if (highPower) {
+                mainHandler.postDelayed(boostTimeoutRunnable, BOOST_SCAN_DURATION_MS)
+            }
         } catch (_: IllegalStateException) {
             _uiState.update { it.copy(scanning = false, statusText = "검색 실패") }
             scheduleRescan(5000L)
+        }
+    }
+
+    fun boostScanIfDisconnected() {
+        if (!_uiState.value.connected && gatt == null) {
+            startScan(forceRestart = true, highPower = true)
         }
     }
 
@@ -403,6 +420,7 @@ class CarBleManager(private val context: Context) {
     }
 
     fun stopScan() {
+        mainHandler.removeCallbacks(boostTimeoutRunnable)
         if (!_uiState.value.scanning) return
         try {
             adapter?.bluetoothLeScanner?.stopScan(scanCallback)
@@ -501,11 +519,14 @@ class CarBleManager(private val context: Context) {
         mainHandler.removeCallbacks(rssiPollRunnable)
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         mainHandler.removeCallbacks(rescanRunnable)
+        mainHandler.removeCallbacks(boostTimeoutRunnable)
         stopScan()
         closeGattLocked()
     }
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 10_000L
+        private const val BOOST_SCAN_DURATION_MS = 15_000L
+        private const val RSSI_POLL_INTERVAL_MS = 2_000L
     }
 }

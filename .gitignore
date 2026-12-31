@@ -1,0 +1,36 @@
+# PlatformIO 빌드 산출물
+firmware/.pio/
+firmware/.vscode/
+
+# Android / Gradle 빌드 산출물
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.keystore
+*.jks
+
+# 비밀키(PSK) 파일 — 절대 Git에 커밋하지 마세요!
+firmware/include/secrets.h
+android/app/src/main/java/com/carnokey/app/protocol/Secrets.kt
+
+# PSK가 포함될 수 있는 빌드 바이너리 전역 제외
+*.apk
+*.aab
+*.uf2
+*.hex
+*.bin
+*.elf
+*.zip
+
+# 실물 스마트키 PCB 사진(제조 QR코드 포함) 퍼블릭 제외
+hardware/solder_guide.png
+hardware/jig_preview.png
+
+# OS / 편집기 임시 파일
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

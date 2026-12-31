@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 안전 영역(중앙 66dp: 21..87) 안에 엔진 스타트 링 + 미니멀 자동차 키 심볼 배치 -->
+    <!-- 외곽 스타트 버튼 링 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,29 A25,25 0 1,1 53.99,29 Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#F3F5F8" />
+    <!-- 중앙 하단 레드 스타트 포인트 바 (시동 버튼 인디케이터) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M47,68 L61,68"
+        android:strokeWidth="3.4"
+        android:strokeColor="#D9383A"
+        android:strokeLineCap="round" />
+    <!-- 간결한 기하학적 스마트키 아이콘 (링 내부 상단) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M45,51 A6.5,6.5 0 1,1 45,50.9 Z"
+        android:strokeWidth="2.8"
+        android:strokeColor="#F3F5F8" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M51.5,51 L68,51 M62,51 L62,57 M66.5,51 L66.5,55.5"
+        android:strokeWidth="2.8"
+        android:strokeColor="#F3F5F8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

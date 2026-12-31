@@ -1,6 +1,6 @@
 # CarNokey — 2020 기아 셀토스 DIY BLE 디지털키
 
-2020년식 기아 셀토스 5버튼 스마트키(`KFOB_3G V1.2`, `SP2 5B_D`, 서연전자)를 `SuperMini nRF52840` 보드와 `TLP222A` 포토MOS 릴레이로 제어하고, 안드로이드 스마트폰으로 **수동 제어 · 오토 폰키 · 원클릭 원격시동**을 수행하는 DIY 프로젝트입니다.
+2020년식 기아 셀토스 5버튼 스마트키(`KFOB_3G V1.2`, `SP2 5B_D`, 서연전자)를 `SuperMini nRF52840` 보드와 `TLP222A` 포토MOS 릴레이로 제어하고, 안드로이드 스마트폰으로 **수동 제어 · 자동 열림·잠금 · 원클릭 원격시동 · 발렛 유지**를 수행하는 DIY 프로젝트입니다.
 
 ---
 
@@ -10,13 +10,13 @@
 | :--- | :--- |
 | **대상 차량/스마트키** | 2020년식 기아 셀토스 5버튼 (`KFOB_3G V1.2`, `SP2 5B_D`, 서연전자) |
 | **스마트키 연결** | 5포인트 점납땜 + **미니 JST `1.25mm` 5P** 암·수 분리형 *(옵션: 무납땜 포고핀 지그)* |
-| **메인 보드** | `TENSTAR SuperMini nRF52840` (Nice!Nano v2 호환, TX `+8dBm`, 상태·연결 LED OFF) |
+| **메인 보드** | `TENSTAR SuperMini nRF52840` (Nice!Nano v2 호환, TX `+8dBm`, 상태·충전 LED OFF/제거) |
 | **절연 스위칭** | `TLP222A` DIP-4 포토MOS × 3 + `220Ω` 저항 × 3 (`SW1 LOCK`, `SW2 UNLOCK`, `SW5 IGN`) |
-| **키 전원 제어** | 보드 내장 `EXT_VCC (P0.13)` 스위칭 (`3.3V ↔ 0V`, 부팅 직후 OFF) |
-| **전원 공급** | **실전:** OBD 스위치 앞단 상시 12V + `1~2A` 퓨즈 + 구형 시거잭 5V 분해 USB<br>**대안:** AA 2구 리튬 건전지(3.0V) 무배선 구동 |
+| **키 전원 제어** | 보드 내장 `EXT_VCC (P0.13)` 스위칭 (`3.3V ↔ 0V`, 부팅 직후·잠금 시 OFF, 열림·주행·발렛 시 ON) |
+| **전원 공급** | **실전:** 실내 퓨즈박스 `예비전원(B+) 10A` (또는 `도어잠금 20A`) 상시 12V + 인라인 퓨즈 + 구형 시거잭 5V 분해 USB (`USB-A to C`)<br>**대안:** AA 2구 리튬 건전지(3.0V) 무배선 구동 |
 | **보안 프로토콜** | 일회용 Nonce(16B) + 단조 증가 카운터 + `HMAC-SHA256` (16바이트 절단) |
-| **오토 폰키 기본값** | RSSI 5샘플 이동평균 `-65dBm` 2초 유지 시 열림 / `-85dBm` 10초 유지(끊김 25초 유예) 시 잠금 |
-| **안드로이드 앱** | Kotlin + Jetpack Compose 다크 오토모티브 UI, 커스텀 어댑티브 아이콘, `Hold-to-Start`(1.2초), Foreground Service |
+| **자동 열림·잠금 & 안전장치** | `0005 Config GATT` 기반 앱 내 실시간 RSSI 거리 튜닝 + 보드 Flash 영구 저장<br>발렛 유지 타이머(10/30/60분), 부팅·수동잠금·근접 원격시동 직후 **자동 열림 안전 무장(`armed`)** 가드<br>기본값: `-65dBm` 2초 유지 시 열림 / `-85dBm` 10초 유지(끊김 25초 유예) 시 잠금 |
+| **안드로이드 앱** | Kotlin + Jetpack Compose 다크 스튜디오 UI, 스노우 화이트 펄 히어로(무지 번호판 공용본 + `debug` 오버라이드 커스텀 가능)<br>셀토스 정면 Adaptive/단색 테마 아이콘, 상태표시줄 SUV 실루엣 아이콘, 간결한 상시 알림(`Seltos` / `키 켜짐`·`키 연결됨`)<br>`Hold-to-Start`(1.2초), 설정 바텀시트(거리 튜닝·발렛·장치 진단)<br>백그라운드 `SCAN_MODE_LOW_POWER` + 앱 열기/탭 시 **15초 `LOW_LATENCY` 부스트 자동 복귀** (RSSI 폴링 2초) |
 
 ---
 
@@ -32,11 +32,11 @@
 
 ```text
 carNokey/
-├── README.md                                       # 프로젝트 개요 및 빠른 시작
-├── .gitignore                                      # 비밀키(PSK), 빌드 바이너리, PCB 실물 사진 제외
+├── README.md                                       # 프로젝트 개요, 빠른 시작, 타 차종 이식 가이드
+├── .gitignore                                      # 비밀키(PSK), 빌드 바이너리, PCB 실물/개인번호판 이미지 제외
 ├── docs/
 │   ├── 01_BOM_AND_HARDWARE.md                      # 부품 리스트, PCB 분석, 전원/회로 설계
-│   └── 02_PROTOCOL_AND_SECURITY.md                 # BLE GATT 규격, 보안 시퀀스, 상태 머신, 타이밍 차트
+│   └── 02_PROTOCOL_AND_SECURITY.md                 # BLE GATT 규격(0001~0005), 보안 시퀀스, 상태 머신, 타이밍 차트
 ├── hardware/
 │   ├── README.md                                   # 클립 검증 및 포고핀 3D 지그 제작 가이드
 │   ├── seltos_jig_template.scad                    # OpenSCAD 파라메트릭 지그 템플릿
@@ -44,13 +44,13 @@ carNokey/
 ├── firmware/                                       # SuperMini nRF52840 (PlatformIO / Arduino nRF52)
 │   ├── platformio.ini
 │   ├── include/
-│   │   ├── config.h                                # UUID, 명령/상태 코드, 타이밍·임계값 상수
+│   │   ├── config.h                                # UUID, 명령/상태 코드, 타이밍·RSSI·안전 무장 상수
 │   │   ├── pins.h                                  # 물리 핀맵(017/020/022, P0.13) 및 LED/센서 옵션
 │   │   ├── crypto_hmac.h                           # SHA-256 / HMAC-SHA256 헤더
 │   │   ├── key_controller.h                        # 키 전원·버튼·매크로·전압 제어 헤더
 │   │   └── secrets.example.h                       # 32바이트 PSK 예시 파일 (secrets.h로 복사)
 │   └── src/
-│       ├── main.cpp                                # BLE GATT 서버, 인증, 오토 폰키, 시리얼 CLI
+│       ├── main.cpp                                # BLE GATT 서버, Config Flash 저장, 발렛, 안전 무장, 시리얼 CLI
 │       ├── crypto_hmac.cpp                         # 외부 의존성 없는 SHA-256 / HMAC-SHA256 구현
 │       └── key_controller.cpp                      # 하드웨어 제어 및 상태 머신 구현
 └── android/                                        # Android (Kotlin + Jetpack Compose + Material3)
@@ -62,15 +62,22 @@ carNokey/
         ├── build.gradle.kts
         └── src/main/
             ├── AndroidManifest.xml
-            ├── res/                                # 어댑티브 런처 아이콘 & 알림 키 아이콘
+            ├── res/
+            │   ├── drawable/
+            │   │   ├── ic_launcher_background.xml  # 어댑티브 런처 다크 배경 (#0D1015)
+            │   │   ├── ic_launcher_monochrome.xml  # Android 13+/One UI 단색 테마 SUV 아이콘
+            │   │   └── ic_stat_car.xml             # 상태표시줄 SUV 정면 실루엣 아이콘
+            │   ├── drawable-nodpi/
+            │   │   ├── ic_launcher_foreground_img.png # 셀토스 정면 LED 런처 전경
+            │   │   └── seltos_hero.png             # 공용 스튜디오 히어로 (무지 번호판)
+            │   └── mipmap-anydpi-v26/              # ic_launcher / ic_launcher_round
             └── java/com/carnokey/app/
-                ├── protocol/CarNokeyProtocol.kt    # UUID, 패킷 인코딩/디코딩, HMAC 서명
-                ├── ble/CarBleManager.kt            # 스캔, 연결, 인증 명령 큐, RSSI 모니터링
-                ├── service/AutoKeyForegroundService.kt # 백그라운드 BLE 유지 및 상태 알림
+                ├── protocol/CarNokeyProtocol.kt    # UUID(0001~0005), 패킷 인코딩/디코딩, HMAC 서명
+                ├── ble/CarBleManager.kt            # LOW_POWER+15초 부스트 스캔, 즉시 재연결, Config 큐
+                ├── service/AutoKeyForegroundService.kt # 백그라운드 BLE 유지 및 간결한 알림(Seltos / 키 켜짐)
                 └── ui/
                     ├── CarIcons.kt                 # 24dp 통일 커스텀 라인 아이콘
-                    ├── SeltosHeroStage.kt          # 셀토스 탑뷰 SUV 실루엣 + 3열 텔레메트리
-                    └── MainActivity.kt             # 다크 오토모티브 UI & Hold-to-Start
+                    └── MainActivity.kt             # 다크 스튜디오 UI, Hold-to-Start, 설정 바텀시트
 ```
 
 ---
@@ -109,7 +116,7 @@ pio run -t upload
 pio device monitor -b 115200
 ```
 
-시리얼 테스트 명령어: `help`, `status`, `bat`, `pwr on`, `pwr off`, `unlock`, `lock`, `start`
+시리얼 테스트 명령어: `help`, `status`, `cfg`, `bat`, `pwr on`, `pwr off`, `unlock`, `lock`, `start`, `auto on`, `auto off`
 
 ### 3단계: 안드로이드 앱 빌드 및 설치
 
@@ -121,23 +128,48 @@ adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 
 ---
 
+## 다른 차량에 적용하기 (타 차종 이식 가이드)
+
+핵심 회로(`SuperMini nRF52840 + TLP222A × 3 + 220Ω × 3`), BLE 보안 프로토콜, 안드로이드 앱은 범용 구조이므로 다른 차량에도 그대로 응용할 수 있습니다.
+
+1. **호환 조건 확인**
+   - `3V` 코인전지(`CR2032`, `CR2450` 등)를 사용하고, 버튼을 눌렀을 때 신호선이 **`GND(-)`로 떨어지는(Active-Low)** 스마트키라면 현대·기아·제네시스 및 대다수 차량에 적용 가능합니다.
+2. **스마트키 5포인트 찾기 (건전지 제거 후 멀티미터 도통 모드)**
+   - **`+` (빨강):** 코인전지 `(+)` 클립과 `0Ω`으로 도통되는 패턴/다리
+   - **`-` (검정):** 코인전지 `(-)` 중앙 판과 `0Ω`으로 도통되는 공통 GND 패드 *(※ `NRESET` 등 테스트/리셋 패드 주의)*
+   - **`LOCK / UNLOCK / IGN` (흰색/노랑/주황):** 각 택트 스위치 다리 중 평소에는 `GND`와 끊어져 있다가 **버튼을 누를 때만 `GND`와 도통**되는 신호 다리 3곳
+3. **펌웨어 2곳 확인·수정**
+   - **전원 스위치 극성 (`firmware/include/pins.h`):** 보드 클론 리비전에 따라 `EXT_VCC (P0.13)` 극성이 다를 수 있습니다. 앱의 **`설정 → 장치 진단 → 전원 ON / OFF`**를 눌러 **`전원 ON`일 때만 리모컨 물리 버튼이 작동**하는지 확인하세요. 반대면 `KEY_PWR_ACTIVE_HIGH`를 `0`으로 바꿉니다.
+   - **원격시동 매크로 (`firmware/include/config.h`, `firmware/src/key_controller.cpp`):** 차종별로 원격시동 버튼 순서나 홀드 시간이 다르면 `MS_REMOTE_*` 상수와 `CMD_REMOTE_START` 시퀀스를 본인 차량 규격에 맞게 수정합니다.
+4. **차량 상시전원 연결**
+   - 실내 퓨즈박스에서 시동 OFF 상태에도 12V가 나오는 **`예비전원(B+)`**(1순위) 또는 **`도어잠금`**(2순위) 슬롯에 연결합니다. *(※ `ACC`, `IG1/IG2`, `에어백`, `제동스위치`, `통합제어기/모듈` 금지)*
+   - 퓨즈를 뽑고 멀티미터로 찍어 **`0V`가 나오는 부하 쪽(OUT)** 다리에 연결하면 차량 퓨즈 보호를 정상적으로 받을 수 있습니다.
+   - `SuperMini nRF52840` 저가형 클론은 USB-C CC 핀 `5.1kΩ` 저항이 생략된 경우가 많아 `C-to-C` 케이블로 켜지지 않을 수 있으므로 **`USB-A to C` 케이블 + USB-A 5V 컨버터** 조합을 권장합니다.
+5. **앱 내 차량 커스터마이징 (선택)**
+   - `android/app/src/main/java/com/carnokey/app/ui/MainActivity.kt`의 차량명(`Seltos`)과 `android/app/src/main/res/drawable-nodpi/seltos_hero.png`를 본인 차량 이미지로 교체합니다.
+   - 실제 번호판 등이 포함된 개인화 이미지는 **`android/app/src/debug/res/drawable-nodpi/seltos_hero.png`**에 두면 디버그 빌드에 자동 오버라이드되면서 `.gitignore`로 공개 저장소 노출을 막을 수 있습니다.
+
+---
+
 ## 제작 · 검증 진행 현황
 
-- [x] `SuperMini nRF52840` 펌웨어 빌드·업로드 (`TX +8dBm`, `LED OFF`)
+- [x] `SuperMini nRF52840` 펌웨어 빌드·업로드 (`TX +8dBm`, 상태 LED OFF, 파란 충전 LED 제거)
 - [x] `TLP222A × 3` + `220Ω × 3` + `JST 1.25mm 5P` 만능기판 결선 및 멀티미터 테스트 통과
-- [x] 구형 시거잭 12V→5V 전원부 + 퓨즈 + 접지 마감
-- [x] 안드로이드 앱 빌드 및 BLE 자동 연결 확인 (다크 오토모티브 UI 1차 리디자인 완료)
-- [ ] 셀토스 스마트키 5포인트 납땜 (`+TERMINAL`, 중앙 바닥 `-`, `SW1`, `SW2`, `SW5`)
-- [ ] 보조배터리 실차 3분 테스트 (잠금/열림/시동/원격시동 유지/4층 수신)
-- [ ] 최종 UI 리디자인 (셀토스 스튜디오 렌더, 설정 바텀시트 분리)
+- [x] 구형 시거잭 12V→5V 전원부 + 인라인 퓨즈 + 접지 마감 및 캡톤·흡음테이프 패키징
+- [x] 셀토스 스마트키 5포인트 납땜 및 실차 열림·잠금·원격시동 성공
+- [x] `P0.13` 전원 ON/OFF 극성 검증 완료 (`장치 진단 → 전원 ON` 시 리모컨 물리 버튼 작동 확인)
+- [x] `0005 Config GATT` 가변 길이 수정 + Flash 영구 저장 + 발렛 유지 타이머 + 자동 열림 안전 무장(`armed`) 구현·플래시·BLE 실연결 검증
+- [x] 안드로이드 앱 스노우 화이트 펄 다크 UI 전면 리디자인, 정면 셀토스 Adaptive/단색 테마 아이콘, 상태표시줄 SUV 아이콘, 간결한 알림(`Seltos / 키 켜짐`)
+- [x] 백그라운드 `SCAN_MODE_LOW_POWER` + 앱 열기/탭 시 15초 `LOW_LATENCY` 부스트 자동 복귀 최적화 및 무선 디버깅 설치 완료
+- [ ] 퓨즈박스 상시전원(`예비전원(B+)` / `도어잠금`) 최종 장착 및 실차 문 앞 거리 튜닝
 
 ---
 
 ## 필수 안전 주의사항
 
 > [!CAUTION]
-> 1. **리튬이온 / 리포(LiPo) 배터리 차량 내부 보관 금지:** 여름철 실내 온도 상승으로 화재 위험이 있습니다.
+> 1. **리튬이온 / 리포(LiPo) 배터리 차량 내부 보관 금지:** 여름철 실내 온도 상승으로 화재·팽창 위험이 있습니다.
 > 2. **USB-C 5V 입력 시 AA 1차 건전지 동시 연결 금지:** 충전 역류 위험이 있습니다.
-> 3. **스마트키 `NRESET` 패드 혼동 금지:** 앞면 QR 왼쪽 흰 원 패드는 `-TERMINAL`이 아닙니다. 반드시 CR2032를 제거한 중앙 바닥 금속 판(`-`)에 납땜하세요.
+> 3. **스마트키 `NRESET` 패드 혼동 금지:** 앞면 QR 왼쪽 흰 원 패드는 `-TERMINAL`이 아닙니다. 반드시 CR2032 `(-)` 판과 `0Ω`으로 도통되는 공통 GND 패드에 납땜하세요.
 > 4. **비상 물리키(블레이드 키) 상시 휴대:** 스마트폰 방전·분실 및 장치 이상 시 대비용입니다.
 > 5. **도난 및 보험 리스크 인지:** 스마트키 기판이 차량 내부에 물리적으로 은닉되어 있으므로 은닉 위치 및 보험 약관상 책임을 충분히 인지하고 사용하세요.

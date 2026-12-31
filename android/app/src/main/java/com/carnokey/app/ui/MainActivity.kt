@@ -18,6 +18,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -38,52 +40,70 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.carnokey.app.R
 import com.carnokey.app.ble.CarBleManager
 import com.carnokey.app.ble.CarUiState
+import com.carnokey.app.protocol.CarNokeyProtocol
 import com.carnokey.app.protocol.CarNokeyProtocol.CarCommand
+import com.carnokey.app.protocol.CarNokeyProtocol.CarState
 import com.carnokey.app.service.AutoKeyForegroundService
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
- * Graphite Dark 오토모티브 컬러 토큰
+ * 순수 다크 스튜디오 오토모티브 컬러 토큰 (#090B0E 기반)
  */
 object CarColors {
-    val Bg = Color(0xFF0D0F12)
-    val Surface = Color(0xFF16191F)
-    val Control = Color(0xFF1E222A)
+    val Bg = Color(0xFF090B0E)
+    val Sheet = Color(0xFF12151A)
+    val Surface = Color(0xFF151920)
+    val Control = Color(0xFF1C2029)
     val Hairline = Color.White.copy(alpha = 0.08f)
 
     val TextPrimary = Color(0xFFF3F5F8)
     val TextSecondary = Color(0xFF9AA3B2)
-    val TextMuted = Color(0xFF636C7B)
+    val TextMuted = Color(0xFF626B7A)
 
     val EngineRed = Color(0xFFD9383A)
     val StatusGreen = Color(0xFF2EB872)
@@ -95,7 +115,7 @@ private val CarDarkScheme = darkColorScheme(
     onPrimary = CarColors.Bg,
     background = CarColors.Bg,
     onBackground = CarColors.TextPrimary,
-    surface = CarColors.Surface,
+    surface = CarColors.Sheet,
     onSurface = CarColors.TextPrimary,
     surfaceVariant = CarColors.Control,
     onSurfaceVariant = CarColors.TextSecondary,
@@ -148,9 +168,11 @@ class MainActivity : ComponentActivity() {
 
                     CarNokeyScreen(
                         state = state,
-                        onConnectClick = { manager?.startScan() },
-                        onToggleAutoKey = { manager?.setAutoKeyEnabled(it) },
-                        onSendCommand = { manager?.sendCommand(it) }
+                        onConnectClick = { manager?.reconnect() },
+                        onSendCommand = { manager?.sendCommand(it) },
+                        onSaveConfig = { auto, unlockRssi, lockRssi, valetMin ->
+                            manager?.updateConfig(auto, unlockRssi, lockRssi, valetMin)
+                        }
                     )
                 }
             }
@@ -186,362 +208,316 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CarNokeyScreen(
     state: CarUiState,
     onConnectClick: () -> Unit,
-    onToggleAutoKey: (Boolean) -> Unit,
-    onSendCommand: (CarCommand) -> Unit
+    onSendCommand: (CarCommand) -> Unit,
+    onSaveConfig: (autoEnabled: Boolean, unlockRssi: Int, lockRssi: Int, valetMin: Int) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
+    var showSettings by remember { mutableStateOf(false) }
     var hintMessage by remember { mutableStateOf("") }
 
-    Column(
+    val carState = state.status?.state ?: CarState.LOCKED_IDLE
+    val valetActive = state.valetMinutesRemaining > 0
+    val isUnlocked = state.connected && (carState == CarState.UNLOCKED_READY || carState == CarState.DRIVING)
+    val isRemoteStarting = state.connected && carState == CarState.REMOTE_STARTING
+
+    val dotColor = when {
+        !state.connected && state.scanning -> CarColors.StatusAmber
+        !state.connected -> CarColors.TextMuted
+        isRemoteStarting -> CarColors.EngineRed
+        valetActive -> CarColors.StatusAmber
+        isUnlocked -> CarColors.StatusGreen
+        else -> CarColors.TextSecondary
+    }
+
+    val statusLabel = when {
+        !state.connected -> state.statusText
+        isRemoteStarting -> "원격시동 중"
+        valetActive -> "발렛 ${state.valetMinutesRemaining}분"
+        else -> carState.label
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(CarColors.Bg)
             .systemBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. 상단 헤더
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
-                Text(
-                    text = "SELTOS",
-                    color = CarColors.TextPrimary,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.6.sp
-                )
-                Text(
-                    text = "2020 · 디지털키",
-                    color = CarColors.TextMuted,
-                    fontSize = 12.sp
-                )
-            }
-
+            // 1. 미니멀 상단 헤더 (테두리 박스 0개)
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // 연결 상태 라이브 도트 배지 (미연결 시 탭하면 재스캔)
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = CarColors.Surface,
-                    border = BorderStroke(1.dp, CarColors.Hairline),
+                Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable(enabled = !state.connected) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onConnectClick()
                         }
+                        .padding(vertical = 4.dp, horizontal = 2.dp)
                 ) {
+                    Text(
+                        text = "Seltos",
+                        color = CarColors.TextPrimary,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.4).sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(7.dp)
+                                .size(6.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    when {
-                                        state.connected -> CarColors.StatusGreen
-                                        state.scanning -> CarColors.StatusAmber
-                                        else -> CarColors.TextMuted
-                                    }
-                                )
+                                .background(dotColor)
                         )
                         Text(
-                            text = when {
-                                state.connected -> "연결됨"
-                                state.scanning -> "검색 중"
-                                else -> "재연결"
-                            },
-                            color = if (state.connected) CarColors.TextPrimary else CarColors.TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            text = statusLabel,
+                            color = CarColors.TextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Normal
                         )
                     }
                 }
 
-                // 상태 갱신(PING) 아이콘 버튼
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = CarColors.Surface,
-                    border = BorderStroke(1.dp, CarColors.Hairline),
+                // 테두리 없는 설정(거리 튜닝·발렛·진단) 아이콘 버튼
+                Box(
                     modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = state.connected) {
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSendCommand(CarCommand.PING)
-                        }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = CarIcons.Refresh,
-                            contentDescription = "상태 갱신",
-                            tint = if (state.connected) CarColors.TextSecondary else CarColors.TextMuted,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // 테스트 PSK 사용 시에만 표시되는 절제된 경고 라인
-        if (state.usingTestPsk) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = CarColors.StatusAmber.copy(alpha = 0.10f),
-                border = BorderStroke(1.dp, CarColors.StatusAmber.copy(alpha = 0.30f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            showSettings = true
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = CarIcons.ShieldAlert,
-                        contentDescription = null,
-                        tint = CarColors.StatusAmber,
-                        modifier = Modifier.size(16.dp)
+                        imageVector = CarIcons.Settings,
+                        contentDescription = "설정",
+                        tint = CarColors.TextSecondary,
+                        modifier = Modifier.size(22.dp)
                     )
+                }
+            }
+
+            // 2. 셀토스 스튜디오 렌더링 히어로 (배경 #090B0E와 완벽히 하나가 됨)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                if (state.usingTestPsk) {
                     Text(
-                        text = "테스트용 기본 PSK 적용 중 — 실차 전 키를 교체하세요",
+                        text = "테스트용 기본 키 사용 중",
                         color = CarColors.StatusAmber,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                } else if (state.status?.lowBatteryWarn == true) {
+                    Text(
+                        text = "키 보드 전압 낮음 · 설정에서 확인",
+                        color = CarColors.StatusAmber,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .padding(bottom = 8.dp)
+                            .clickable { showSettings = true }
+                    )
+                }
+
+                Image(
+                    painter = painterResource(id = R.drawable.seltos_hero),
+                    contentDescription = "2020 기아 셀토스",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alpha(if (state.connected) 1f else 0.72f)
+                )
+            }
+
+            // 3. 하단 순정급 컨트롤 영역
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // 3열 원형/스퀴클 퀵 액션: 열림 · 잠금 · 발렛
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    QuickActionTile(
+                        label = "열림",
+                        icon = CarIcons.Unlock,
+                        enabled = state.connected,
+                        active = isUnlocked && !valetActive,
+                        accentColor = CarColors.StatusGreen,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            hintMessage = ""
+                            onSendCommand(CarCommand.UNLOCK)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuickActionTile(
+                        label = "잠금",
+                        icon = CarIcons.Lock,
+                        enabled = state.connected,
+                        active = state.connected && carState == CarState.LOCKED_IDLE && !valetActive,
+                        accentColor = CarColors.TextPrimary,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            hintMessage = ""
+                            onSendCommand(CarCommand.LOCK)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuickActionTile(
+                        label = if (valetActive) "${state.valetMinutesRemaining}분" else "발렛",
+                        icon = CarIcons.Valet,
+                        enabled = state.connected,
+                        active = valetActive,
+                        accentColor = CarColors.StatusAmber,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            hintMessage = ""
+                            if (valetActive) {
+                                onSaveConfig(
+                                    state.autoKeyEnabled,
+                                    state.unlockRssiThreshold,
+                                    state.lockRssiThreshold,
+                                    0
+                                )
+                            } else {
+                                onSaveConfig(
+                                    state.autoKeyEnabled,
+                                    state.unlockRssiThreshold,
+                                    state.lockRssiThreshold,
+                                    30
+                                )
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // 1.2초 길게 눌러 원격시동 바
+                HoldToStartBar(
+                    enabled = state.connected,
+                    onTriggered = {
+                        hintMessage = ""
+                        onSendCommand(CarCommand.REMOTE_START)
+                    },
+                    onShortTap = {
+                        hintMessage = "1.2초 길게 누르면 시동이 걸립니다"
+                    }
+                )
+
+                // 하단 조용한 1줄 메타 (탭하면 설정 시트 오픈)
+                val footerText = when {
+                    hintMessage.isNotBlank() -> hintMessage
+                    state.lastMessage.isNotBlank() -> state.lastMessage
+                    state.autoKeyEnabled -> "자동 열림·잠금 켜짐"
+                    else -> "자동 열림·잠금 꺼짐"
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { showSettings = true }
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = footerText,
+                        color = CarColors.TextMuted,
                         fontSize = 12.sp
                     )
                 }
             }
         }
+    }
 
-        // 2. 셀토스 히어로 스테이지 + 텔레메트리 스트립
-        SeltosHeroStage(state = state)
-
-        // 3. 메인 액션 1행: 문 열림 (오프화이트 주 액션) / 문 잠금 (다크 서피스)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+    if (showSettings) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showSettings = false },
+            sheetState = sheetState,
+            containerColor = CarColors.Sheet,
+            contentColor = CarColors.TextPrimary,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
         ) {
-            PrimaryKeyButton(
-                label = "문 열림",
-                icon = CarIcons.Unlock,
-                enabled = state.connected,
-                inverted = true,
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    hintMessage = ""
-                    onSendCommand(CarCommand.UNLOCK)
-                },
-                modifier = Modifier.weight(1f)
-            )
-            PrimaryKeyButton(
-                label = "문 잠금",
-                icon = CarIcons.Lock,
-                enabled = state.connected,
-                inverted = false,
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    hintMessage = ""
-                    onSendCommand(CarCommand.LOCK)
-                },
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        // 4. 메인 액션 2행: 길게 눌러 원격시동 (1.2초 프레스-앤-홀드)
-        HoldToStartButton(
-            enabled = state.connected,
-            onTriggered = {
-                hintMessage = ""
-                onSendCommand(CarCommand.REMOTE_START)
-            },
-            onShortTap = {
-                hintMessage = "1.2초 길게 누르면 원격시동이 실행됩니다"
-            }
-        )
-
-        // 5. 오토 폰키 & 보조 제어 통합 패널
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = CarColors.Surface,
-            border = BorderStroke(1.dp, CarColors.Hairline),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                // 오토 폰키 토글 행
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = CarIcons.Radar,
-                            contentDescription = null,
-                            tint = if (state.autoKeyEnabled) CarColors.TextPrimary else CarColors.TextMuted,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = "오토 폰키",
-                                color = CarColors.TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = "열림 ${state.unlockRssiThreshold} dBm · 잠금 ${state.lockRssiThreshold} dBm",
-                                color = CarColors.TextMuted,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                    }
-
-                    Switch(
-                        checked = state.autoKeyEnabled,
-                        onCheckedChange = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onToggleAutoKey(it)
-                        },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = CarColors.Bg,
-                            checkedTrackColor = CarColors.TextPrimary,
-                            uncheckedThumbColor = CarColors.TextSecondary,
-                            uncheckedTrackColor = CarColors.Control,
-                            uncheckedBorderColor = CarColors.Hairline
-                        )
-                    )
-                }
-
-                HorizontalDivider(thickness = 1.dp, color = CarColors.Hairline)
-
-                // 보조 제어 3열 (전원 ON / 전원 OFF / 트렁크)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SecondaryActionCell(
-                        label = "전원 ON",
-                        icon = CarIcons.KeyPower,
-                        enabled = state.connected,
-                        active = state.connected && state.status?.keyPowerOn == true,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSendCommand(CarCommand.KEY_POWER_ON)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    SecondaryActionCell(
-                        label = "전원 OFF",
-                        icon = CarIcons.KeyPower,
-                        enabled = state.connected,
-                        active = false,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSendCommand(CarCommand.KEY_POWER_OFF)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    SecondaryActionCell(
-                        label = "트렁크",
-                        icon = CarIcons.Trunk,
-                        enabled = state.connected,
-                        active = false,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSendCommand(CarCommand.TRUNK)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-
-        // 6. 하단 메타 라인 (최근 실행 결과 / 힌트)
-        val footerText = when {
-            hintMessage.isNotBlank() -> hintMessage
-            state.lastMessage.isNotBlank() -> state.lastMessage
-            else -> "로컬 HMAC-SHA256 암호화 채널"
-        }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 4.dp, bottom = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = footerText,
-                color = CarColors.TextMuted,
-                fontSize = 12.sp
+            SettingsSheetContent(
+                state = state,
+                onSendCommand = onSendCommand,
+                onSaveConfig = onSaveConfig
             )
         }
     }
 }
 
 @Composable
-private fun PrimaryKeyButton(
+private fun QuickActionTile(
     label: String,
     icon: ImageVector,
     enabled: Boolean,
-    inverted: Boolean,
+    active: Boolean,
+    accentColor: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val bgColor = when {
-        !enabled -> CarColors.Surface
-        inverted -> CarColors.TextPrimary
-        else -> CarColors.Control
+        !enabled -> CarColors.Surface.copy(alpha = 0.6f)
+        active -> accentColor.copy(alpha = 0.14f)
+        else -> CarColors.Surface
     }
     val fgColor = when {
         !enabled -> CarColors.TextMuted
-        inverted -> CarColors.Bg
+        active -> accentColor
         else -> CarColors.TextPrimary
     }
-    val border = if (inverted && enabled) null else BorderStroke(1.dp, CarColors.Hairline)
+    val borderColor = if (active && enabled) accentColor.copy(alpha = 0.40f) else CarColors.Hairline
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(18.dp),
         color = bgColor,
-        border = border,
+        border = BorderStroke(1.dp, borderColor),
         modifier = modifier
-            .height(60.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .height(84.dp)
+            .clip(RoundedCornerShape(18.dp))
             .clickable(enabled = enabled, onClick = onClick)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = null,
+                contentDescription = label,
                 tint = fgColor,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(22.dp)
             )
-            Spacer(modifier = Modifier.width(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = label,
-                color = fgColor,
-                fontSize = 16.sp,
+                color = if (enabled) CarColors.TextSecondary else CarColors.TextMuted,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.Medium
             )
         }
@@ -549,7 +525,7 @@ private fun PrimaryKeyButton(
 }
 
 @Composable
-private fun HoldToStartButton(
+private fun HoldToStartBar(
     enabled: Boolean,
     onTriggered: () -> Unit,
     onShortTap: () -> Unit
@@ -559,16 +535,16 @@ private fun HoldToStartButton(
     val progress = remember { Animatable(0f) }
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = CarColors.Surface,
         border = BorderStroke(
             width = 1.dp,
-            color = if (enabled) CarColors.EngineRed.copy(alpha = 0.45f) else CarColors.Hairline
+            color = if (enabled) CarColors.EngineRed.copy(alpha = 0.42f) else CarColors.Hairline
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .height(60.dp)
+            .clip(RoundedCornerShape(16.dp))
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 detectTapGestures(
@@ -597,7 +573,6 @@ private fun HoldToStartButton(
             }
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // 홀드 진행률 채움 바
             if (progress.value > 0f) {
                 Box(
                     modifier = Modifier
@@ -631,47 +606,340 @@ private fun HoldToStartButton(
 }
 
 @Composable
-private fun SecondaryActionCell(
-    label: String,
-    icon: ImageVector,
-    enabled: Boolean,
-    active: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+private fun SettingsSheetContent(
+    state: CarUiState,
+    onSendCommand: (CarCommand) -> Unit,
+    onSaveConfig: (autoEnabled: Boolean, unlockRssi: Int, lockRssi: Int, valetMin: Int) -> Unit
 ) {
-    val bgColor = if (active) CarColors.StatusGreen.copy(alpha = 0.14f) else CarColors.Control
-    val fgColor = when {
-        !enabled -> CarColors.TextMuted
-        active -> CarColors.StatusGreen
-        else -> CarColors.TextSecondary
-    }
-    val borderColor = if (active) CarColors.StatusGreen.copy(alpha = 0.38f) else CarColors.Hairline
+    val haptic = LocalHapticFeedback.current
+    var draftAuto by remember { mutableStateOf(state.autoKeyEnabled) }
+    var draftUnlock by remember { mutableFloatStateOf(state.unlockRssiThreshold.toFloat()) }
+    var draftLock by remember { mutableFloatStateOf(state.lockRssiThreshold.toFloat()) }
 
+    LaunchedEffect(state.configSynced, state.autoKeyEnabled, state.unlockRssiThreshold, state.lockRssiThreshold) {
+        if (!state.savingConfig) {
+            draftAuto = state.autoKeyEnabled
+            draftUnlock = state.unlockRssiThreshold.toFloat()
+            draftLock = state.lockRssiThreshold.toFloat()
+        }
+    }
+
+    val liveRssi = state.phoneRssiAvg
+    val hasLiveRssi = liveRssi > -120
+
+    val unlockInt = draftUnlock.roundToInt().coerceIn(CarNokeyProtocol.RSSI_UNLOCK_MIN, CarNokeyProtocol.RSSI_UNLOCK_MAX)
+    val maxAllowedLock = (unlockInt - CarNokeyProtocol.RSSI_HYST_MIN_GAP).coerceAtMost(CarNokeyProtocol.RSSI_LOCK_MAX)
+    val lockInt = draftLock.roundToInt().coerceIn(CarNokeyProtocol.RSSI_LOCK_MIN, maxAllowedLock)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 24.dp)
+            .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        // 타이틀
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "설정 및 거리 튜닝",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = CarColors.TextPrimary
+            )
+            Text(
+                text = if (hasLiveRssi) "현재 $liveRssi dBm" else "신호 없음",
+                style = TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = if (hasLiveRssi) CarColors.StatusGreen else CarColors.TextMuted
+            )
+        }
+
+        // 자동 열림·잠금 스위치
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("자동 열림·잠금", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                Text("가까워지면 열림 · 멀어지면 잠금", fontSize = 12.sp, color = CarColors.TextMuted)
+            }
+            Switch(
+                checked = draftAuto,
+                onCheckedChange = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    draftAuto = it
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = CarColors.Bg,
+                    checkedTrackColor = CarColors.TextPrimary,
+                    uncheckedThumbColor = CarColors.TextSecondary,
+                    uncheckedTrackColor = CarColors.Control,
+                    uncheckedBorderColor = CarColors.Hairline
+                )
+            )
+        }
+
+        // 열림 거리 슬라이더
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("열림 신호 (가까움)", fontSize = 13.sp, color = CarColors.TextSecondary)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "$unlockInt dBm",
+                        style = TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = CarColors.TextPrimary
+                    )
+                    SmallChipButton(
+                        text = "현재 거리로",
+                        enabled = hasLiveRssi,
+                        onClick = {
+                            val v = liveRssi.coerceIn(CarNokeyProtocol.RSSI_UNLOCK_MIN, CarNokeyProtocol.RSSI_UNLOCK_MAX)
+                            draftUnlock = v.toFloat()
+                            if (draftLock > v - CarNokeyProtocol.RSSI_HYST_MIN_GAP) {
+                                draftLock = (v - CarNokeyProtocol.RSSI_HYST_MIN_GAP)
+                                    .coerceAtLeast(CarNokeyProtocol.RSSI_LOCK_MIN).toFloat()
+                            }
+                        }
+                    )
+                }
+            }
+            Slider(
+                value = draftUnlock,
+                onValueChange = { newVal ->
+                    draftUnlock = newVal
+                    val u = newVal.roundToInt()
+                    if (draftLock > u - CarNokeyProtocol.RSSI_HYST_MIN_GAP) {
+                        draftLock = (u - CarNokeyProtocol.RSSI_HYST_MIN_GAP)
+                            .coerceAtLeast(CarNokeyProtocol.RSSI_LOCK_MIN).toFloat()
+                    }
+                },
+                valueRange = CarNokeyProtocol.RSSI_UNLOCK_MIN.toFloat()..CarNokeyProtocol.RSSI_UNLOCK_MAX.toFloat(),
+                colors = SliderDefaults.colors(
+                    thumbColor = CarColors.TextPrimary,
+                    activeTrackColor = CarColors.TextPrimary,
+                    inactiveTrackColor = CarColors.Control
+                )
+            )
+        }
+
+        // 잠금 거리 슬라이더
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("잠금 신호 (멀어짐)", fontSize = 13.sp, color = CarColors.TextSecondary)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "$lockInt dBm",
+                        style = TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = CarColors.TextPrimary
+                    )
+                    SmallChipButton(
+                        text = "현재 거리로",
+                        enabled = hasLiveRssi,
+                        onClick = {
+                            val maxL = (unlockInt - CarNokeyProtocol.RSSI_HYST_MIN_GAP)
+                                .coerceAtMost(CarNokeyProtocol.RSSI_LOCK_MAX)
+                            draftLock = liveRssi.coerceIn(CarNokeyProtocol.RSSI_LOCK_MIN, maxL).toFloat()
+                        }
+                    )
+                }
+            }
+            Slider(
+                value = draftLock,
+                onValueChange = { newVal ->
+                    val maxL = (unlockInt - CarNokeyProtocol.RSSI_HYST_MIN_GAP)
+                        .coerceAtMost(CarNokeyProtocol.RSSI_LOCK_MAX).toFloat()
+                    draftLock = newVal.coerceIn(CarNokeyProtocol.RSSI_LOCK_MIN.toFloat(), maxL)
+                },
+                valueRange = CarNokeyProtocol.RSSI_LOCK_MIN.toFloat()..CarNokeyProtocol.RSSI_LOCK_MAX.toFloat(),
+                colors = SliderDefaults.colors(
+                    thumbColor = CarColors.TextPrimary,
+                    activeTrackColor = CarColors.TextSecondary,
+                    inactiveTrackColor = CarColors.Control
+                )
+            )
+        }
+
+        Button(
+            onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onSaveConfig(draftAuto, unlockInt, lockInt, CarNokeyProtocol.VALET_KEEP)
+            },
+            enabled = state.connected && !state.savingConfig,
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = CarColors.TextPrimary,
+                contentColor = CarColors.Bg,
+                disabledContainerColor = CarColors.Control,
+                disabledContentColor = CarColors.TextMuted
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        ) {
+            Text(
+                text = if (state.savingConfig) "저장 중..." else "보드에 영구 저장",
+                fontWeight = FontWeight.Medium,
+                fontSize = 14.sp
+            )
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = CarColors.Hairline)
+
+        // 발렛 유지 타이머
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("발렛 · 키 유지 타이머", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                if (state.valetMinutesRemaining > 0) {
+                    Text(
+                        text = "${state.valetMinutesRemaining}분 남음",
+                        fontSize = 12.sp,
+                        color = CarColors.StatusAmber
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val options = listOf(0 to "해제", 10 to "10분", 30 to "30분", 60 to "60분")
+                options.forEach { (mins, text) ->
+                    val selected = if (mins == 0) state.valetMinutesRemaining == 0 else false
+                    SmallChipButton(
+                        text = text,
+                        enabled = state.connected,
+                        highlighted = selected,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSaveConfig(draftAuto, unlockInt, lockInt, mins)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = CarColors.Hairline)
+
+        // 장치 진단 & 수동 전원 테스트
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("장치 진단", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = CarColors.TextSecondary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                DiagItem("키 전원", if (!state.connected) "--" else if (state.status?.keyPowerOn == true) "ON" else "OFF")
+                DiagItem("보드 전압", state.status?.let { String.format("%.2f V", it.batteryMv / 1000.0) } ?: "--")
+                DiagItem("신호 세기", if (hasLiveRssi) "$liveRssi dBm" else "--")
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SmallChipButton(
+                    text = "갱신",
+                    enabled = state.connected,
+                    onClick = { onSendCommand(CarCommand.PING) },
+                    modifier = Modifier.weight(1f)
+                )
+                SmallChipButton(
+                    text = "전원 ON",
+                    enabled = state.connected,
+                    onClick = { onSendCommand(CarCommand.KEY_POWER_ON) },
+                    modifier = Modifier.weight(1f)
+                )
+                SmallChipButton(
+                    text = "전원 OFF",
+                    enabled = state.connected,
+                    onClick = { onSendCommand(CarCommand.KEY_POWER_OFF) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagItem(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, fontSize = 11.sp, color = CarColors.TextMuted)
+        Text(
+            text = value,
+            style = TextStyle(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+                fontFeatureSettings = "tnum"
+            ),
+            color = CarColors.TextPrimary
+        )
+    }
+}
+
+@Composable
+private fun SmallChipButton(
+    text: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    highlighted: Boolean = false
+) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = bgColor,
-        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(8.dp),
+        color = if (highlighted) CarColors.TextPrimary.copy(alpha = 0.14f) else CarColors.Control,
+        border = BorderStroke(
+            1.dp,
+            if (highlighted) CarColors.TextPrimary.copy(alpha = 0.36f) else CarColors.Hairline
+        ),
         modifier = modifier
-            .height(52.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(34.dp)
+            .clip(RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
     ) {
-        Column(
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.fillMaxSize()
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 10.dp)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = fgColor,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = label,
-                color = fgColor,
+                text = text,
                 fontSize = 12.sp,
+                color = if (enabled) CarColors.TextSecondary else CarColors.TextMuted,
                 fontWeight = FontWeight.Medium
             )
         }

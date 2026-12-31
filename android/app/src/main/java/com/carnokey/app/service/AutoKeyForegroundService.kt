@@ -34,24 +34,31 @@ class AutoKeyForegroundService : Service() {
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var bleManager: CarBleManager
+    private var lastNotifText: Pair<String, String>? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         bleManager = CarBleManager(this)
-        startForeground(NOTIFICATION_ID, buildNotification(CarUiState()))
+        val initialState = CarUiState()
+        lastNotifText = formatNotificationText(initialState)
+        startForeground(NOTIFICATION_ID, buildNotification(initialState))
 
         serviceScope.launch {
             bleManager.uiState.collectLatest { state ->
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIFICATION_ID, buildNotification(state))
+                val text = formatNotificationText(state)
+                if (text != lastNotifText) {
+                    lastNotifText = text
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification(state))
+                }
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!bleManager.uiState.value.connected) {
-            bleManager.startScan()
+            bleManager.startScan(forceRestart = true)
         }
         return START_STICKY
     }
@@ -68,14 +75,28 @@ class AutoKeyForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "CarNokey 오토 폰키 상태",
+                "Seltos 키",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "셀토스 BLE 디지털키 연결 및 건전지 상태를 표시합니다."
+                description = "셀토스 디지털 키 백그라운드 연결 상태"
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(channel)
         }
+    }
+
+    private fun formatNotificationText(state: CarUiState): Pair<String, String> {
+        val body = when {
+            state.connected && state.valetMinutesRemaining > 0 ->
+                "연결됨 · 발렛 ${state.valetMinutesRemaining}분 남음"
+            state.connected ->
+                "키 연결됨"
+            state.autoKeyEnabled ->
+                "키 켜짐"
+            else ->
+                "키 꺼짐"
+        }
+        return "Seltos" to body
     }
 
     private fun buildNotification(state: CarUiState): Notification {
@@ -86,16 +107,16 @@ class AutoKeyForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val battText = state.status?.let { "${it.batteryMv / 1000.0}V" } ?: "-"
-        val rssiText = if (state.phoneRssiAvg > -120) "${state.phoneRssiAvg}dBm" else "-"
-        val title = if (state.connected) "CarNokey 연결됨" else "CarNokey 대기/검색 중"
-        val body = "${state.status?.state?.label ?: state.statusText} · RSSI $rssiText · 키 건전지 $battText"
+        val (title, body) = formatNotificationText(state)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_key)
+            .setSmallIcon(R.drawable.ic_stat_car)
             .setContentTitle(title)
             .setContentText(body)
             .setContentIntent(openAppIntent)
+            .setShowWhen(false)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()

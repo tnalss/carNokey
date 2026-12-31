@@ -29,6 +29,9 @@ android/app/src/main/java/com/carnokey/app/protocol/Secrets.kt
 hardware/solder_guide.png
 hardware/jig_preview.png
 
+# 개인 차량 번호판이 포함된 로컬 전용 디버그 히어로 이미지
+android/app/src/debug/res/drawable-nodpi/seltos_hero.png
+
 # OS / 편집기 임시 파일
 .DS_Store
 Thumbs.db

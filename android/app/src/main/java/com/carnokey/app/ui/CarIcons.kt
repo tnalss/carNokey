@@ -223,4 +223,43 @@ object CarIcons {
             }
         }
     }
+
+    val Settings: ImageVector by lazy {
+        buildIcon("Settings") {
+            path(
+                fill = null,
+                stroke = Stroke,
+                strokeLineWidth = 1.75f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // 미니멀 슬라이더 튜닝 아이콘 (설정/거리 튜닝 시트 직관적 표현)
+                moveTo(4f, 7f); lineTo(20f, 7f)
+                moveTo(4f, 12f); lineTo(20f, 12f)
+                moveTo(4f, 17f); lineTo(20f, 17f)
+                moveTo(9f, 5f); lineTo(9f, 9f)
+                moveTo(15.5f, 10f); lineTo(15.5f, 14f)
+                moveTo(10.5f, 15f); lineTo(10.5f, 19f)
+            }
+        }
+    }
+
+    val Valet: ImageVector by lazy {
+        buildIcon("Valet") {
+            path(
+                fill = null,
+                stroke = Stroke,
+                strokeLineWidth = 1.75f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 3.8f)
+                arcTo(8.2f, 8.2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 11.99f, 3.8f)
+                close()
+                moveTo(12f, 7.6f)
+                lineTo(12f, 12.2f)
+                lineTo(15.2f, 14.0f)
+            }
+        }
+    }
 }

@@ -14,6 +14,13 @@
 | **Challenge** | `7a9c0002-4e3b-4c9a-9f12-8b7d6e5a4c00` | Read / Notify | **20 Bytes** | 연결 시 및 매 명령 완료 후 갱신되는 일회용 난수 + 다음 카운터 |
 | **Command** | `7a9c0003-4e3b-4c9a-9f12-8b7d6e5a4c00` | Write | **21 Bytes** | HMAC-SHA256 서명이 포함된 제어 명령 |
 | **Status** | `7a9c0004-4e3b-4c9a-9f12-8b7d6e5a4c00` | Read / Notify | **8 Bytes** | 현재 차량키 상태, 전압, RSSI, 직전 명령 결과 |
+| **Config** | `7a9c0005-4e3b-4c9a-9f12-8b7d6e5a4c00` | Read / Notify / Write | **4B / 24B** | 오토 폰키·RSSI 거리 임계값(Flash 영구 저장)·발렛 타이머 |
+
+### Config 패킷 (Read/Notify 4B, Write 24B)
+- **Read / Notify (4 Bytes):** `auto_enabled(1B) | unlock_rssi_i8(1B) | lock_rssi_i8(1B) | valet_min_rem(1B)`
+- **Write (24 Bytes):** `auto_enabled(1B) | unlock_rssi_i8(1B) | lock_rssi_i8(1B) | valet_min(1B) | counter_le(4B) | hmac_trunc(16B)`
+  - `valet_min`: `0`=해제, `1~60`=N분 유지 시작, `0xFF`=기존 발렛 유지하고 RSSI/오토만 저장
+  - HMAC 입력(25B): `nonce(16B) || 0x08(1B) || byte[0..3](4B) || counter_le(4B)`
 
 ---
 

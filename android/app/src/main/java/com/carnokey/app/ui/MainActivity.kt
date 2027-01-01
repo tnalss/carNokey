@@ -60,6 +60,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -171,9 +172,10 @@ class MainActivity : ComponentActivity() {
                         state = state,
                         onConnectClick = { manager?.reconnect() },
                         onSendCommand = { manager?.sendCommand(it) },
-                        onSaveConfig = { auto, unlockRssi, lockRssi, valetMin ->
-                            manager?.updateConfig(auto, unlockRssi, lockRssi, valetMin)
-                        }
+                        onSaveSettings = { auto, unlockRssi, lockRssi, unlockHoldSec, lockHoldSec ->
+                            manager?.saveSettings(auto, unlockRssi, lockRssi, unlockHoldSec, lockHoldSec, usePhoneRssi = true)
+                        },
+                        onSetValetMinutes = { mins -> manager?.setValetMinutes(mins) }
                     )
                 }
             }
@@ -220,7 +222,14 @@ private fun CarNokeyScreen(
     state: CarUiState,
     onConnectClick: () -> Unit,
     onSendCommand: (CarCommand) -> Unit,
-    onSaveConfig: (autoEnabled: Boolean, unlockRssi: Int, lockRssi: Int, valetMin: Int) -> Unit
+    onSaveSettings: (
+        autoEnabled: Boolean,
+        unlockRssi: Int,
+        lockRssi: Int,
+        unlockHoldSec: Int,
+        lockHoldSec: Int
+    ) -> Unit,
+    onSetValetMinutes: (Int) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     var showSettings by remember { mutableStateOf(false) }
@@ -403,19 +412,9 @@ private fun CarNokeyScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             hintMessage = ""
                             if (valetActive) {
-                                onSaveConfig(
-                                    state.autoKeyEnabled,
-                                    state.unlockRssiThreshold,
-                                    state.lockRssiThreshold,
-                                    0
-                                )
+                                onSetValetMinutes(0)
                             } else {
-                                onSaveConfig(
-                                    state.autoKeyEnabled,
-                                    state.unlockRssiThreshold,
-                                    state.lockRssiThreshold,
-                                    30
-                                )
+                                onSetValetMinutes(30)
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -434,7 +433,7 @@ private fun CarNokeyScreen(
                     }
                 )
 
-                // 하단 조용한 1줄 메타 (탭하면 설정 시트 오픈)
+                // 하단 순수 상태 표시 1줄 (클릭 시 설정으로 이동하지 않음 — 설정은 우측 상단 아이콘 전용)
                 val footerText = when {
                     hintMessage.isNotBlank() -> hintMessage
                     state.lastMessage.isNotBlank() -> state.lastMessage
@@ -444,8 +443,6 @@ private fun CarNokeyScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { showSettings = true }
                         .padding(vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -471,7 +468,8 @@ private fun CarNokeyScreen(
             SettingsSheetContent(
                 state = state,
                 onSendCommand = onSendCommand,
-                onSaveConfig = onSaveConfig
+                onSaveSettings = onSaveSettings,
+                onSetValetMinutes = onSetValetMinutes
             )
         }
     }
@@ -615,27 +613,57 @@ private fun HoldToStartBar(
 private fun SettingsSheetContent(
     state: CarUiState,
     onSendCommand: (CarCommand) -> Unit,
-    onSaveConfig: (autoEnabled: Boolean, unlockRssi: Int, lockRssi: Int, valetMin: Int) -> Unit
+    onSaveSettings: (
+        autoEnabled: Boolean,
+        unlockRssi: Int,
+        lockRssi: Int,
+        unlockHoldSec: Int,
+        lockHoldSec: Int
+    ) -> Unit,
+    onSetValetMinutes: (Int) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     var draftAuto by remember { mutableStateOf(state.autoKeyEnabled) }
     var draftUnlock by remember { mutableFloatStateOf(state.unlockRssiThreshold.toFloat()) }
     var draftLock by remember { mutableFloatStateOf(state.lockRssiThreshold.toFloat()) }
+    var draftUnlockHold by remember { mutableIntStateOf(state.unlockHoldSec) }
+    var draftLockHold by remember { mutableIntStateOf(state.lockHoldSec) }
+    var savedNotice by remember { mutableStateOf(false) }
 
-    LaunchedEffect(state.configSynced, state.autoKeyEnabled, state.unlockRssiThreshold, state.lockRssiThreshold) {
-        if (!state.savingConfig) {
-            draftAuto = state.autoKeyEnabled
-            draftUnlock = state.unlockRssiThreshold.toFloat()
-            draftLock = state.lockRssiThreshold.toFloat()
-        }
+    LaunchedEffect(
+        state.autoKeyEnabled,
+        state.unlockRssiThreshold,
+        state.lockRssiThreshold,
+        state.unlockHoldSec,
+        state.lockHoldSec
+    ) {
+        draftAuto = state.autoKeyEnabled
+        draftUnlock = state.unlockRssiThreshold.toFloat()
+        draftLock = state.lockRssiThreshold.toFloat()
+        draftUnlockHold = state.unlockHoldSec
+        draftLockHold = state.lockHoldSec
     }
 
-    val liveRssi = state.phoneRssiAvg
+    val liveRssi = if (state.connected) state.phoneRssiAvg else -127
     val hasLiveRssi = liveRssi > -120
 
-    val unlockInt = draftUnlock.roundToInt().coerceIn(CarNokeyProtocol.RSSI_UNLOCK_MIN, CarNokeyProtocol.RSSI_UNLOCK_MAX)
-    val maxAllowedLock = (unlockInt - CarNokeyProtocol.RSSI_HYST_MIN_GAP).coerceAtMost(CarNokeyProtocol.RSSI_LOCK_MAX)
-    val lockInt = draftLock.roundToInt().coerceIn(CarNokeyProtocol.RSSI_LOCK_MIN, maxAllowedLock)
+    val unlockInt = draftUnlock.roundToInt().coerceIn(CarBleManager.APP_UNLOCK_MIN, CarBleManager.APP_UNLOCK_MAX)
+    val maxAllowedLock = (unlockInt - CarBleManager.APP_HYST_MIN_GAP).coerceAtMost(CarBleManager.APP_LOCK_MAX)
+    val lockInt = draftLock.roundToInt().coerceIn(CarBleManager.APP_LOCK_MIN, maxAllowedLock)
+
+    fun setUnlockValue(v: Int) {
+        val u = v.coerceIn(CarBleManager.APP_UNLOCK_MIN, CarBleManager.APP_UNLOCK_MAX)
+        draftUnlock = u.toFloat()
+        val maxL = (u - CarBleManager.APP_HYST_MIN_GAP).coerceAtMost(CarBleManager.APP_LOCK_MAX)
+        if (draftLock > maxL) draftLock = maxL.toFloat()
+        savedNotice = false
+    }
+
+    fun setLockValue(v: Int) {
+        val maxL = (unlockInt - CarBleManager.APP_HYST_MIN_GAP).coerceAtMost(CarBleManager.APP_LOCK_MAX)
+        draftLock = v.coerceIn(CarBleManager.APP_LOCK_MIN, maxL).toFloat()
+        savedNotice = false
+    }
 
     Column(
         modifier = Modifier
@@ -644,22 +672,22 @@ private fun SettingsSheetContent(
             .navigationBarsPadding()
             .padding(horizontal = 24.dp)
             .padding(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
-        // 타이틀
+        // 1. 헤더
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "설정 및 거리 튜닝",
+                text = "설정",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = CarColors.TextPrimary
             )
             Text(
-                text = if (hasLiveRssi) "현재 $liveRssi dBm" else "신호 없음",
+                text = if (hasLiveRssi) "현재 $liveRssi dBm" else "미연결",
                 style = TextStyle(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 13.sp,
@@ -669,7 +697,7 @@ private fun SettingsSheetContent(
             )
         }
 
-        // 자동 열림·잠금 스위치
+        // 2. 자동 열림·잠금 스위치
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -684,6 +712,7 @@ private fun SettingsSheetContent(
                 onCheckedChange = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     draftAuto = it
+                    savedNotice = false
                 },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = CarColors.Bg,
@@ -695,18 +724,24 @@ private fun SettingsSheetContent(
             )
         }
 
-        // 열림 거리 슬라이더
+        // 3. 열림 거리 (-95 ~ -45 dBm)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("열림 신호 (가까움)", fontSize = 13.sp, color = CarColors.TextSecondary)
+                Text("열림 거리", fontSize = 13.sp, color = CarColors.TextSecondary)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    SmallChipButton(
+                        text = "-",
+                        enabled = unlockInt > CarBleManager.APP_UNLOCK_MIN,
+                        onClick = { setUnlockValue(unlockInt - 1) },
+                        modifier = Modifier.width(34.dp)
+                    )
                     Text(
                         text = "$unlockInt dBm",
                         style = TextStyle(
@@ -718,30 +753,22 @@ private fun SettingsSheetContent(
                         color = CarColors.TextPrimary
                     )
                     SmallChipButton(
-                        text = "현재 거리로",
+                        text = "+",
+                        enabled = unlockInt < CarBleManager.APP_UNLOCK_MAX,
+                        onClick = { setUnlockValue(unlockInt + 1) },
+                        modifier = Modifier.width(34.dp)
+                    )
+                    SmallChipButton(
+                        text = "현재 위치",
                         enabled = hasLiveRssi,
-                        onClick = {
-                            val v = liveRssi.coerceIn(CarNokeyProtocol.RSSI_UNLOCK_MIN, CarNokeyProtocol.RSSI_UNLOCK_MAX)
-                            draftUnlock = v.toFloat()
-                            if (draftLock > v - CarNokeyProtocol.RSSI_HYST_MIN_GAP) {
-                                draftLock = (v - CarNokeyProtocol.RSSI_HYST_MIN_GAP)
-                                    .coerceAtLeast(CarNokeyProtocol.RSSI_LOCK_MIN).toFloat()
-                            }
-                        }
+                        onClick = { setUnlockValue(liveRssi) }
                     )
                 }
             }
             Slider(
                 value = draftUnlock,
-                onValueChange = { newVal ->
-                    draftUnlock = newVal
-                    val u = newVal.roundToInt()
-                    if (draftLock > u - CarNokeyProtocol.RSSI_HYST_MIN_GAP) {
-                        draftLock = (u - CarNokeyProtocol.RSSI_HYST_MIN_GAP)
-                            .coerceAtLeast(CarNokeyProtocol.RSSI_LOCK_MIN).toFloat()
-                    }
-                },
-                valueRange = CarNokeyProtocol.RSSI_UNLOCK_MIN.toFloat()..CarNokeyProtocol.RSSI_UNLOCK_MAX.toFloat(),
+                onValueChange = { setUnlockValue(it.roundToInt()) },
+                valueRange = CarBleManager.APP_UNLOCK_MIN.toFloat()..CarBleManager.APP_UNLOCK_MAX.toFloat(),
                 colors = SliderDefaults.colors(
                     thumbColor = CarColors.TextPrimary,
                     activeTrackColor = CarColors.TextPrimary,
@@ -750,18 +777,24 @@ private fun SettingsSheetContent(
             )
         }
 
-        // 잠금 거리 슬라이더
+        // 4. 잠금 거리 (-105 ~ -55 dBm)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("잠금 신호 (멀어짐)", fontSize = 13.sp, color = CarColors.TextSecondary)
+                Text("잠금 거리", fontSize = 13.sp, color = CarColors.TextSecondary)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    SmallChipButton(
+                        text = "-",
+                        enabled = lockInt > CarBleManager.APP_LOCK_MIN,
+                        onClick = { setLockValue(lockInt - 1) },
+                        modifier = Modifier.width(34.dp)
+                    )
                     Text(
                         text = "$lockInt dBm",
                         style = TextStyle(
@@ -773,24 +806,22 @@ private fun SettingsSheetContent(
                         color = CarColors.TextPrimary
                     )
                     SmallChipButton(
-                        text = "현재 거리로",
+                        text = "+",
+                        enabled = lockInt < maxAllowedLock,
+                        onClick = { setLockValue(lockInt + 1) },
+                        modifier = Modifier.width(34.dp)
+                    )
+                    SmallChipButton(
+                        text = "현재 위치",
                         enabled = hasLiveRssi,
-                        onClick = {
-                            val maxL = (unlockInt - CarNokeyProtocol.RSSI_HYST_MIN_GAP)
-                                .coerceAtMost(CarNokeyProtocol.RSSI_LOCK_MAX)
-                            draftLock = liveRssi.coerceIn(CarNokeyProtocol.RSSI_LOCK_MIN, maxL).toFloat()
-                        }
+                        onClick = { setLockValue(liveRssi) }
                     )
                 }
             }
             Slider(
                 value = draftLock,
-                onValueChange = { newVal ->
-                    val maxL = (unlockInt - CarNokeyProtocol.RSSI_HYST_MIN_GAP)
-                        .coerceAtMost(CarNokeyProtocol.RSSI_LOCK_MAX).toFloat()
-                    draftLock = newVal.coerceIn(CarNokeyProtocol.RSSI_LOCK_MIN.toFloat(), maxL)
-                },
-                valueRange = CarNokeyProtocol.RSSI_LOCK_MIN.toFloat()..CarNokeyProtocol.RSSI_LOCK_MAX.toFloat(),
+                onValueChange = { setLockValue(it.roundToInt()) },
+                valueRange = CarBleManager.APP_LOCK_MIN.toFloat()..CarBleManager.APP_LOCK_MAX.toFloat(),
                 colors = SliderDefaults.colors(
                     thumbColor = CarColors.TextPrimary,
                     activeTrackColor = CarColors.TextSecondary,
@@ -799,12 +830,63 @@ private fun SettingsSheetContent(
             )
         }
 
+        // 5. 반응 시간 (1줄 2그룹)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("열림 반응", fontSize = 12.sp, color = CarColors.TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(1, 2, 3).forEach { sec ->
+                        SmallChipButton(
+                            text = "${sec}초",
+                            enabled = true,
+                            highlighted = draftUnlockHold == sec,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                draftUnlockHold = sec
+                                savedNotice = false
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("잠금 대기", fontSize = 12.sp, color = CarColors.TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(3, 5, 10).forEach { sec ->
+                        SmallChipButton(
+                            text = "${sec}초",
+                            enabled = true,
+                            highlighted = draftLockHold == sec,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                draftLockHold = sec
+                                savedNotice = false
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 6. 저장 버튼
         Button(
             onClick = {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onSaveConfig(draftAuto, unlockInt, lockInt, CarNokeyProtocol.VALET_KEEP)
+                onSaveSettings(draftAuto, unlockInt, lockInt, draftUnlockHold, draftLockHold)
+                savedNotice = true
             },
-            enabled = state.connected && !state.savingConfig,
+            enabled = !state.savingConfig,
             shape = RoundedCornerShape(12.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = CarColors.TextPrimary,
@@ -817,7 +899,11 @@ private fun SettingsSheetContent(
                 .height(48.dp)
         ) {
             Text(
-                text = if (state.savingConfig) "저장 중..." else "보드에 영구 저장",
+                text = when {
+                    state.savingConfig -> "저장 중..."
+                    savedNotice -> "저장 완료"
+                    else -> "저장"
+                },
                 fontWeight = FontWeight.Medium,
                 fontSize = 14.sp
             )
@@ -825,15 +911,15 @@ private fun SettingsSheetContent(
 
         HorizontalDivider(thickness = 1.dp, color = CarColors.Hairline)
 
-        // 발렛 유지 타이머
+        // 7. 발렛 타이머
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("발렛 · 키 유지 타이머", fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                if (state.valetMinutesRemaining > 0) {
+                Text("발렛 · 키 유지", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                if (state.connected && state.valetMinutesRemaining > 0) {
                     Text(
                         text = "${state.valetMinutesRemaining}분 남음",
                         fontSize = 12.sp,
@@ -847,14 +933,18 @@ private fun SettingsSheetContent(
             ) {
                 val options = listOf(0 to "해제", 10 to "10분", 30 to "30분", 60 to "60분")
                 options.forEach { (mins, text) ->
-                    val selected = if (mins == 0) state.valetMinutesRemaining == 0 else false
+                    val selected = if (mins == 0) {
+                        state.connected && state.valetMinutesRemaining == 0
+                    } else {
+                        state.connected && state.valetMinutesRemaining in (mins - 9)..mins
+                    }
                     SmallChipButton(
                         text = text,
                         enabled = state.connected,
                         highlighted = selected,
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSaveConfig(draftAuto, unlockInt, lockInt, mins)
+                            onSetValetMinutes(mins)
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -864,7 +954,7 @@ private fun SettingsSheetContent(
 
         HorizontalDivider(thickness = 1.dp, color = CarColors.Hairline)
 
-        // 장치 진단 & 수동 전원 테스트
+        // 8. 장치 진단 (미연결 시 3개 모두 "--")
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("장치 진단", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = CarColors.TextSecondary)
             Row(
@@ -872,8 +962,8 @@ private fun SettingsSheetContent(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 DiagItem("키 전원", if (!state.connected) "--" else if (state.status?.keyPowerOn == true) "ON" else "OFF")
-                DiagItem("보드 전압", state.status?.let { String.format("%.2f V", it.batteryMv / 1000.0) } ?: "--")
-                DiagItem("신호 세기", if (hasLiveRssi) "$liveRssi dBm" else "--")
+                DiagItem("보드 전압", if (!state.connected) "--" else state.status?.let { String.format("%.2f V", it.batteryMv / 1000.0) } ?: "--")
+                DiagItem("신호 세기", if (!state.connected || !hasLiveRssi) "--" else "$liveRssi dBm")
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -940,11 +1030,13 @@ private fun SmallChipButton(
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 10.dp)
+            modifier = Modifier.padding(horizontal = 6.dp)
         ) {
             Text(
                 text = text,
                 fontSize = 12.sp,
+                maxLines = 1,
+                softWrap = false,
                 color = if (enabled) CarColors.TextSecondary else CarColors.TextMuted,
                 fontWeight = FontWeight.Medium
             )

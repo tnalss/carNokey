@@ -201,10 +201,12 @@ CommandResult KeyController::executeCommand(CarCommand cmd, uint32_t now_ms) {
             break;
 
         case CMD_REMOTE_START:
-            // 20년식 셀토스 원격시동: 전원 ON -> 350ms -> LOCK 250ms -> 1000ms -> IGN 3500ms -> 500ms -> 전원 OFF
+            // 20년식 셀토스 원격시동: (전원 꺼져있을 때 ON -> 900ms) -> LOCK 250ms -> 1000ms -> IGN 3500ms -> 500ms -> 전원 OFF
             state_ = STATE_REMOTE_STARTING;
-            setKeyPower(true);
-            delay(MS_REMOTE_PWR_WAIT);
+            if (!key_power_on_) {
+                setKeyPower(true);
+                delay(MS_REMOTE_PWR_WAIT);
+            }
             pulseButton(PIN_BTN_LOCK, MS_BTN_SHORT);
             delay(MS_REMOTE_GAP);
             pulseButton(PIN_BTN_IGN, MS_REMOTE_IGN_HOLD);

@@ -72,10 +72,10 @@
 
 | 코드 | 이름 | 동작 시퀀스 |
 | :---: | :--- | :--- |
-| `0x01` | `CMD_UNLOCK` | 키 전원 ON → `300ms` 대기 → `UNLOCK(SW2)` `250ms` 누름 (**전원 유지**, 상태=`UNLOCKED_READY`) |
-| `0x02` | `CMD_LOCK` | (전원 꺼져있던 경우 ON → `300ms`) → `LOCK(SW1)` `250ms` → `300ms` → **키 전원 OFF** (상태=`LOCKED_IDLE`) |
-| `0x03` | `CMD_REMOTE_START` | 키 전원 ON → `350ms` → `LOCK(SW1)` `250ms` → `1000ms` → `IGN(SW5)` `3500ms` → `500ms` → **키 전원 OFF** (상태=`LOCKED_IDLE`) |
-| `0x04` | `CMD_TRUNK` | (전원 꺼져있던 경우 ON → `300ms`) → `TRUNK(SW3)` `1500ms` → **원래 전원 상태 복원** |
+| `0x01` | `CMD_UNLOCK` | (전원 꺼져있던 경우 ON → `900ms` 대기) → `UNLOCK(SW2)` `250ms` 누름 (**전원 유지**, 상태=`UNLOCKED_READY`) |
+| `0x02` | `CMD_LOCK` | (전원 꺼져있던 경우 ON → `900ms` 대기) → `LOCK(SW1)` `250ms` → `300ms` → **키 전원 OFF** (상태=`LOCKED_IDLE`) |
+| `0x03` | `CMD_REMOTE_START` | (전원 꺼져있던 경우 ON → `900ms` 대기) → `LOCK(SW1)` `250ms` → `1000ms` → `IGN(SW5)` `3500ms` → `500ms` → **키 전원 OFF** (상태=`LOCKED_IDLE`) |
+| `0x04` | `CMD_TRUNK` | (전원 꺼져있던 경우 ON → `900ms` 대기) → `TRUNK(SW3)` `1500ms` → **원래 전원 상태 복원** |
 | `0x05` | `CMD_KEY_POWER_ON` | 키 전원만 ON (시동 허용용) |
 | `0x06` | `CMD_KEY_POWER_OFF` | 키 전원만 OFF |
 | `0x07` | `CMD_PING` | 키 조작 없이 전압/상태/RSSI 갱신 후 `Status` Notify |
@@ -143,7 +143,7 @@ stateDiagram-v2
 
 ```text
 키 전원(3V)  : ____/████████████████████████████████████████████████████\____
-                   |<350ms>|
+                   |<900ms>|
 SW1 (LOCK)   : ____________/███\____________________________________________
                            |250|
 대기         :                 |<---- 1000ms ---->|

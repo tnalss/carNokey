@@ -81,10 +81,10 @@ static constexpr uint8_t FLAG_LOW_BAT_WARN = 0x02; // bit1: 건전지 경고 전
 // ============================================================================
 // 2020 기아 셀토스(KFOB_3G V1.2) 버튼 매크로 타이밍 (ms)
 // ============================================================================
-static constexpr uint32_t MS_PWR_STABILIZE      = 300;  // 키 전원 ON 후 안정화
+static constexpr uint32_t MS_PWR_STABILIZE      = 900;  // 키 전원 ON(0V 콜드 부팅) 후 RF MCU 안정화 대기
 static constexpr uint32_t MS_BTN_SHORT          = 250;  // LOCK / UNLOCK 짧은 누름
 static constexpr uint32_t MS_LOCK_BEFORE_OFF    = 300;  // LOCK 후 전원 OFF 전 대기
-static constexpr uint32_t MS_REMOTE_PWR_WAIT    = 350;  // 원격시동 전 전원 안정화
+static constexpr uint32_t MS_REMOTE_PWR_WAIT    = 900;  // 원격시동 전 전원 ON 안정화 대기
 static constexpr uint32_t MS_REMOTE_GAP         = 1000; // LOCK → IGN 대기 (순정 제한: 4초 이내)
 static constexpr uint32_t MS_REMOTE_IGN_HOLD    = 3500; // SW5(IGN) 길게 누름 (순정 최소: 2초)
 static constexpr uint32_t MS_REMOTE_AFTER_WAIT  = 500;  // 원격시동 완료 후 전원 OFF 전 대기

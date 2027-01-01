@@ -1,6 +1,8 @@
 package com.carnokey.app.ble
 
 import android.annotation.SuppressLint
+import android.app.AlarmManager
+import android.app.PendingIntent
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
@@ -14,12 +16,22 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.hardware.TriggerEvent
+import android.hardware.TriggerEventListener
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
+import androidx.core.content.ContextCompat
 import com.carnokey.app.BuildConfig
 import com.carnokey.app.protocol.CarNokeyProtocol
 import com.carnokey.app.protocol.CarNokeyProtocol.CarCommand
@@ -88,8 +100,22 @@ class CarBleManager(private val context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+    private val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private val significantMotionSensor: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
     private val adapter: BluetoothAdapter? get() = bluetoothManager.adapter
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val scanTransitionWakeLock: PowerManager.WakeLock =
+        powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CarNokey:ScanRefresh").apply {
+            setReferenceCounted(false)
+        }
+    private val scanRefreshPendingIntent: PendingIntent = PendingIntent.getBroadcast(
+        context,
+        SCAN_REFRESH_REQUEST_CODE,
+        Intent(ACTION_SCAN_REFRESH).setPackage(context.packageName),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
 
     private val psk: ByteArray = CarNokeyProtocol.hexToBytes(BuildConfig.CARNOKEY_PSK_HEX)
 
@@ -124,6 +150,11 @@ class CarBleManager(private val context: Context) {
     private var manualPowerOnActive = false
     private var autoUnlockFollowUpPending = false
     private var autoUnlockFollowUpScheduled = false
+    private var lastScanStartedAtElapsedMs = 0L
+    private var pendingStartHighPower = false
+    private var startScanDeferred = false
+    private var motionTriggerArmed = false
+    private var receiversRegistered = false
 
     // 앱 정밀 자동 열림·잠금 상태 추적 (모두 mainHandler 스레드에서 접근)
     private var hasConnectedBefore = false
@@ -221,11 +252,172 @@ class CarBleManager(private val context: Context) {
         }
     }
 
-    // 삼성 One UI의 5분(300,000ms) 연속 스캔 타임아웃/스로틀링을 피하기 위해 4분마다 가볍게 스캔 갱신
+    // 삼성 One UI의 5분(300,000ms) 연속 스캔 타임아웃을 피하기 위한 보조 핸들러 타이머 (주 타이머는 ELAPSED_REALTIME_WAKEUP 알람)
     private val scanRefreshRunnable = Runnable {
-        if (!_uiState.value.connected && gatt == null && _uiState.value.scanning && !manualBoostActive) {
-            startScan(forceRestart = true, highPower = false)
+        refreshBackgroundScan("handler_timer", forceHighPower = false)
+    }
+
+    private val deferredStartScanRunnable = Runnable {
+        startScanDeferred = false
+        if (!_uiState.value.connected && gatt == null) {
+            performStartScan(pendingStartHighPower)
         }
+    }
+
+    private val rearmMotionTriggerRunnable = Runnable {
+        armMotionTriggerIfNeeded()
+    }
+
+    private val motionTriggerListener = object : TriggerEventListener() {
+        override fun onTrigger(event: TriggerEvent?) {
+            mainHandler.post {
+                motionTriggerArmed = false
+                if (!_uiState.value.connected && gatt == null && _uiState.value.autoKeyEnabled) {
+                    val elapsedSinceStart = SystemClock.elapsedRealtime() - lastScanStartedAtElapsedMs
+                    if (!_uiState.value.scanning || elapsedSinceStart >= MIN_MOTION_REFRESH_AGE_MS) {
+                        refreshBackgroundScan("significant_motion", forceHighPower = false)
+                    }
+                    mainHandler.removeCallbacks(rearmMotionTriggerRunnable)
+                    mainHandler.postDelayed(rearmMotionTriggerRunnable, MOTION_REARM_COOLDOWN_MS)
+                }
+            }
+        }
+    }
+
+    private val wakeupScanReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            val act = intent?.action ?: return
+            mainHandler.post {
+                when (act) {
+                    ACTION_SCAN_REFRESH -> {
+                        refreshBackgroundScan("wakeup_alarm", forceHighPower = false)
+                    }
+                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        if (!_uiState.value.connected && gatt == null && _uiState.value.autoKeyEnabled) {
+                            val ageMs = SystemClock.elapsedRealtime() - lastScanStartedAtElapsedMs
+                            if (!_uiState.value.scanning || (!manualBoostActive && ageMs >= MIN_SCREEN_ON_BOOST_AGE_MS)) {
+                                refreshBackgroundScan("screen_wakeup", forceHighPower = true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    init {
+        registerWakeupReceivers()
+    }
+
+    private fun registerWakeupReceivers() {
+        if (receiversRegistered) return
+        val refreshFilter = IntentFilter(ACTION_SCAN_REFRESH)
+        ContextCompat.registerReceiver(
+            context,
+            wakeupScanReceiver,
+            refreshFilter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        val screenFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        ContextCompat.registerReceiver(
+            context,
+            wakeupScanReceiver,
+            screenFilter,
+            ContextCompat.RECEIVER_EXPORTED
+        )
+        receiversRegistered = true
+    }
+
+    private fun acquireScanTransitionWakeLock(durationMs: Long = SCAN_WAKELOCK_MS) {
+        try {
+            scanTransitionWakeLock.acquire(durationMs)
+        } catch (_: Exception) {
+            // 시스템 예외 무시
+        }
+    }
+
+    private fun scheduleScanRefreshAlarm() {
+        cancelScanRefreshAlarm()
+        if (!_uiState.value.autoKeyEnabled) return
+        val triggerAt = SystemClock.elapsedRealtime() + SCAN_REFRESH_INTERVAL_MS
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()) {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    triggerAt,
+                    scanRefreshPendingIntent
+                )
+            } else {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    triggerAt,
+                    scanRefreshPendingIntent
+                )
+            }
+        } catch (_: SecurityException) {
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                triggerAt,
+                scanRefreshPendingIntent
+            )
+        }
+    }
+
+    private fun cancelScanRefreshAlarm() {
+        try {
+            alarmManager.cancel(scanRefreshPendingIntent)
+        } catch (_: Exception) {
+            // 무시
+        }
+    }
+
+    private fun armMotionTriggerIfNeeded() {
+        if (motionTriggerArmed || significantMotionSensor == null || sensorManager == null) return
+        if (_uiState.value.connected || gatt != null || !_uiState.value.autoKeyEnabled) return
+        try {
+            motionTriggerArmed = sensorManager.requestTriggerSensor(motionTriggerListener, significantMotionSensor)
+        } catch (_: Exception) {
+            motionTriggerArmed = false
+        }
+    }
+
+    private fun disarmMotionTrigger() {
+        mainHandler.removeCallbacks(rearmMotionTriggerRunnable)
+        if (!motionTriggerArmed || significantMotionSensor == null || sensorManager == null) return
+        try {
+            sensorManager.cancelTriggerSensor(motionTriggerListener, significantMotionSensor)
+        } catch (_: Exception) {
+            // 무시
+        }
+        motionTriggerArmed = false
+    }
+
+    private fun refreshBackgroundScan(reason: String, forceHighPower: Boolean) {
+        if (_uiState.value.connected || gatt != null) {
+            cancelScanRefreshAlarm()
+            return
+        }
+        if (startScanDeferred) {
+            if (forceHighPower && !pendingStartHighPower) {
+                pendingStartHighPower = true
+            }
+            return
+        }
+        val ageMs = SystemClock.elapsedRealtime() - lastScanStartedAtElapsedMs
+        if (!forceHighPower && manualBoostActive && ageMs in 0 until (BOOST_SCAN_DURATION_MS + 5_000L)) {
+            scheduleScanRefreshAlarm()
+            return
+        }
+        if (!forceHighPower && _uiState.value.scanning && !manualBoostActive && ageMs in 0 until MIN_BG_REFRESH_AGE_MS) {
+            scheduleScanRefreshAlarm()
+            return
+        }
+        Log.i(TAG, "Refreshing BLE scan (reason=$reason, highPower=$forceHighPower, prevAgeMs=$ageMs)")
+        acquireScanTransitionWakeLock()
+        startScan(forceRestart = true, highPower = forceHighPower)
     }
 
     private val connectTimeoutRunnable = Runnable {
@@ -343,6 +535,7 @@ class CarBleManager(private val context: Context) {
                 mainHandler.removeCallbacks(rescanRunnable)
                 mainHandler.removeCallbacks(boostTimeoutRunnable)
                 mainHandler.removeCallbacks(scanRefreshRunnable)
+                Log.i(TAG, "Target sighted (rssi=${result.rssi}dBm, boost=$manualBoostActive) -> connecting")
                 stopScan()
                 closeGattLocked()
                 _uiState.update { it.copy(statusText = "연결 중") }
@@ -368,6 +561,8 @@ class CarBleManager(private val context: Context) {
                     return@post
                 }
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    disarmMotionTrigger()
+                    cancelScanRefreshAlarm()
                     mainHandler.removeCallbacks(rescanRunnable)
                     mainHandler.removeCallbacks(connectTimeoutRunnable)
                     mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
@@ -409,6 +604,7 @@ class CarBleManager(private val context: Context) {
                     cancelWarmupLocked()
                     resetAutoTimers()
 
+                    Log.i(TAG, "GATT connected (disconnectedMs=$disconnectedMs, armed=$armedOnConnect)")
                     _uiState.update {
                         it.copy(
                             connected = true,
@@ -418,6 +614,7 @@ class CarBleManager(private val context: Context) {
                     }
                     g.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    Log.i(TAG, "GATT disconnected (status=$status) -> scheduling rescan")
                     mainHandler.removeCallbacks(connectTimeoutRunnable)
                     mainHandler.removeCallbacks(rssiPollRunnable)
                     mainHandler.removeCallbacks(rssiReadTimeoutRunnable)
@@ -1039,6 +1236,7 @@ class CarBleManager(private val context: Context) {
                     }
                 }
                 if ((now - unlockCondSinceMs) >= st.unlockHoldSec * 1000L) {
+                    Log.i(TAG, "Auto UNLOCK triggered (rssi=${rssi}dBm, threshold=${st.unlockRssiThreshold}dBm)")
                     unlockCondSinceMs = 0L
                     lastAutoActionMs = now
                     autoUnlockFollowUpPending = true
@@ -1065,6 +1263,7 @@ class CarBleManager(private val context: Context) {
                 unlockCondSinceMs = 0L
                 if (lockCondSinceMs == 0L) lockCondSinceMs = now
                 if ((now - lockCondSinceMs) >= st.lockHoldSec * 1000L) {
+                    Log.i(TAG, "Auto LOCK triggered (rssi=${rssi}dBm, threshold=${st.lockRssiThreshold}dBm)")
                     lockCondSinceMs = 0L
                     lastAutoActionMs = now
                     setManualDisarmed(false)
@@ -1085,16 +1284,46 @@ class CarBleManager(private val context: Context) {
         mainHandler.removeCallbacks(scanRefreshRunnable)
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null) {
+            mainHandler.removeCallbacks(deferredStartScanRunnable)
+            startScanDeferred = false
             manualBoostActive = false
+            cancelScanRefreshAlarm()
             _uiState.update { it.copy(scanning = false, statusText = "블루투스 꺼짐") }
             scheduleRescan(5000L)
             return
         }
-        if (_uiState.value.scanning) {
+        val wasScanning = _uiState.value.scanning
+        if (wasScanning) {
             if (!forceRestart) return
-            stopScan()
+            stopScan(keepRefreshSchedule = false)
+            // 삼성 One UI의 하드웨어 스캔 필터 슬롯(40개)이 shim 레이어에서 완전히 반환되도록 180ms 뒤 재시작
+            pendingStartHighPower = highPower
+            startScanDeferred = true
+            acquireScanTransitionWakeLock()
+            _uiState.update { it.copy(statusText = "검색 중") }
+            mainHandler.removeCallbacks(deferredStartScanRunnable)
+            mainHandler.postDelayed(deferredStartScanRunnable, SCAN_RESTART_GAP_MS)
+            return
         }
+        if (startScanDeferred) {
+            pendingStartHighPower = pendingStartHighPower || highPower
+            acquireScanTransitionWakeLock()
+            mainHandler.removeCallbacks(deferredStartScanRunnable)
+            mainHandler.postDelayed(deferredStartScanRunnable, SCAN_RESTART_GAP_MS)
+            return
+        }
+        performStartScan(highPower)
+    }
 
+    private fun performStartScan(highPower: Boolean) {
+        val scanner = adapter?.bluetoothLeScanner
+        if (scanner == null) {
+            manualBoostActive = false
+            cancelScanRefreshAlarm()
+            _uiState.update { it.copy(scanning = false, statusText = "블루투스 꺼짐") }
+            scheduleRescan(5000L)
+            return
+        }
         manualBoostActive = highPower
         val filter = ScanFilter.Builder()
             .setServiceUuid(ParcelUuid(CarNokeyProtocol.SERVICE_UUID))
@@ -1112,13 +1341,24 @@ class CarBleManager(private val context: Context) {
         _uiState.update { it.copy(scanning = true, statusText = "검색 중") }
         try {
             scanner.startScan(listOf(filter), settings, scanCallback)
+            lastScanStartedAtElapsedMs = SystemClock.elapsedRealtime()
+            Log.i(TAG, "BLE scan started (mode=$scanMode, highPower=$highPower)")
             if (highPower) {
+                // 화면이 잠깐 켜졌다 바로 슬립에 빠져 15초 핸들러가 지연되더라도 3분 30초 웨이크업 알람이 백업하도록 유지
+                scheduleScanRefreshAlarm()
                 mainHandler.postDelayed(boostTimeoutRunnable, BOOST_SCAN_DURATION_MS)
             } else if (_uiState.value.autoKeyEnabled) {
                 mainHandler.postDelayed(scanRefreshRunnable, SCAN_REFRESH_INTERVAL_MS)
+                scheduleScanRefreshAlarm()
+                armMotionTriggerIfNeeded()
+            } else {
+                cancelScanRefreshAlarm()
+                disarmMotionTrigger()
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "startScan failed: ${e.javaClass.simpleName}")
             manualBoostActive = false
+            cancelScanRefreshAlarm()
             _uiState.update { it.copy(scanning = false, statusText = "검색 실패") }
             scheduleRescan(5000L)
         }
@@ -1126,6 +1366,7 @@ class CarBleManager(private val context: Context) {
 
     fun boostScanIfDisconnected() {
         if (!_uiState.value.connected && gatt == null) {
+            if (manualBoostActive || (startScanDeferred && pendingStartHighPower)) return
             startScan(forceRestart = true, highPower = true)
         }
     }
@@ -1137,8 +1378,11 @@ class CarBleManager(private val context: Context) {
         mainHandler.removeCallbacks(postWriteChallengePollRunnable)
         mainHandler.removeCallbacks(prewarmExpireRunnable)
         mainHandler.removeCallbacks(rescanRunnable)
+        mainHandler.removeCallbacks(deferredStartScanRunnable)
         mainHandler.removeCallbacks(ackTimeoutRunnable)
         mainHandler.removeCallbacks(flushRetryRunnable)
+        startScanDeferred = false
+        pendingStartHighPower = false
         cancelWarmupLocked()
         closeGattLocked()
         boardBackupSynced = false
@@ -1171,9 +1415,14 @@ class CarBleManager(private val context: Context) {
         startScan(forceRestart = true, highPower = true)
     }
 
-    fun stopScan() {
+    fun stopScan(keepRefreshSchedule: Boolean = false) {
         mainHandler.removeCallbacks(boostTimeoutRunnable)
         mainHandler.removeCallbacks(scanRefreshRunnable)
+        mainHandler.removeCallbacks(deferredStartScanRunnable)
+        startScanDeferred = false
+        if (!keepRefreshSchedule) {
+            cancelScanRefreshAlarm()
+        }
         manualBoostActive = false
         if (!_uiState.value.scanning) return
         try {
@@ -1369,11 +1618,29 @@ class CarBleManager(private val context: Context) {
         mainHandler.removeCallbacks(rescanRunnable)
         mainHandler.removeCallbacks(boostTimeoutRunnable)
         mainHandler.removeCallbacks(scanRefreshRunnable)
+        mainHandler.removeCallbacks(deferredStartScanRunnable)
         mainHandler.removeCallbacks(ackTimeoutRunnable)
         mainHandler.removeCallbacks(flushRetryRunnable)
+        disarmMotionTrigger()
+        cancelScanRefreshAlarm()
         cancelWarmupLocked()
         stopScan()
         closeGattLocked()
+        if (receiversRegistered) {
+            try {
+                context.unregisterReceiver(wakeupScanReceiver)
+            } catch (_: Exception) {
+                // 무시
+            }
+            receiversRegistered = false
+        }
+        try {
+            if (scanTransitionWakeLock.isHeld) {
+                scanTransitionWakeLock.release()
+            }
+        } catch (_: Exception) {
+            // 무시
+        }
     }
 
     companion object {
@@ -1397,9 +1664,19 @@ class CarBleManager(private val context: Context) {
         const val DEFAULT_UNLOCK_HOLD_SEC = 1
         const val DEFAULT_LOCK_HOLD_SEC = 5
 
+        private const val TAG = "CarNokeyBle"
+        private const val ACTION_SCAN_REFRESH = "com.carnokey.app.ACTION_SCAN_REFRESH"
+        private const val SCAN_REFRESH_REQUEST_CODE = 4101
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val BOOST_SCAN_DURATION_MS = 15_000L
-        private const val SCAN_REFRESH_INTERVAL_MS = 240_000L
+        // 삼성 One UI의 5분(300,000ms) 강제 타임아웃 전에 여유 있게 갱신 (3분 30초)
+        private const val SCAN_REFRESH_INTERVAL_MS = 210_000L
+        private const val SCAN_RESTART_GAP_MS = 180L
+        private const val SCAN_WAKELOCK_MS = 1_500L
+        private const val MIN_BG_REFRESH_AGE_MS = 60_000L
+        private const val MIN_MOTION_REFRESH_AGE_MS = 60_000L
+        private const val MOTION_REARM_COOLDOWN_MS = 60_000L
+        private const val MIN_SCREEN_ON_BOOST_AGE_MS = 15_000L
         private const val MIN_AUTO_CONNECT_FLOOR_DBM = -95
         private const val MIN_AUTO_CONNECT_CEIL_DBM = -88
         private const val ACK_TIMEOUT_MS = 8_500L

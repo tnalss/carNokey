@@ -25,6 +25,7 @@ import com.carnokey.app.protocol.CarNokeyProtocol
 import com.carnokey.app.protocol.CarNokeyProtocol.CarCommand
 import com.carnokey.app.protocol.CarNokeyProtocol.CarState
 import com.carnokey.app.protocol.CarNokeyProtocol.ChallengePacket
+import com.carnokey.app.protocol.CarNokeyProtocol.CommandResult
 import com.carnokey.app.protocol.CarNokeyProtocol.StatusPacket
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -102,10 +103,16 @@ class CarBleManager(private val context: Context) {
 
     private var initialSyncDone = false
     private var readingChallenge = false
+    private var readingRssi = false
     private var waitingAck = false
     private var manualBoostActive = false
     private var warmupTargetCmd: CarCommand? = null
+    private var awaitingTargetCmd: CarCommand? = null
     private var warmupTimerScheduled = false
+    private var unconfirmedWarmupPowerOn = false
+    private var manualPowerOnActive = false
+    private var autoUnlockFollowUpPending = false
+    private var autoUnlockFollowUpScheduled = false
 
     // 앱 정밀 자동 열림·잠금 상태 추적 (모두 mainHandler 스레드에서 접근)
     private var hasConnectedBefore = false
@@ -164,14 +171,28 @@ class CarBleManager(private val context: Context) {
             val activeGatt = gatt
             if (activeGatt != null && _uiState.value.connected) {
                 evaluateAppAutoKey()
-                // 초기 Read, 키 전원 예열, 명령/설정 Write 응답 대기 중에는 GATT 충돌을 피하기 위해 RSSI 요청을 건너뜀
-                if (initialSyncDone && !waitingAck && !readingChallenge &&
-                    warmupTargetCmd == null && pendingActions.isEmpty()
+                // 초기 Read, 키 전원 예열/본 명령 완료 대기, Write/Read 응답 대기 중에는 GATT 충돌을 막기 위해 RSSI 요청을 건너뜀
+                if (initialSyncDone && !waitingAck && !readingChallenge && !readingRssi &&
+                    warmupTargetCmd == null && awaitingTargetCmd == null &&
+                    !autoUnlockFollowUpScheduled && pendingActions.isEmpty()
                 ) {
-                    activeGatt.readRemoteRssi()
+                    if (activeGatt.readRemoteRssi()) {
+                        readingRssi = true
+                        mainHandler.removeCallbacks(rssiReadTimeoutRunnable)
+                        mainHandler.postDelayed(rssiReadTimeoutRunnable, RSSI_READ_TIMEOUT_MS)
+                    }
                 }
                 val nextDelay = if (_uiState.value.autoKeyEnabled) RSSI_POLL_AUTO_MS else RSSI_POLL_MANUAL_MS
                 mainHandler.postDelayed(this, nextDelay)
+            }
+        }
+    }
+
+    private val rssiReadTimeoutRunnable = Runnable {
+        if (readingRssi) {
+            readingRssi = false
+            if (pendingActions.isNotEmpty()) {
+                flushActionQueue()
             }
         }
     }
@@ -217,9 +238,15 @@ class CarBleManager(private val context: Context) {
 
     private val ackTimeoutRunnable = Runnable {
         if (waitingAck) {
+            val hadInFlightCommand = warmupTargetCmd != null || awaitingTargetCmd != null
             waitingAck = false
             readingChallenge = false
+            readingRssi = false
+            mainHandler.removeCallbacks(rssiReadTimeoutRunnable)
             cancelWarmupLocked()
+            if (hadInFlightCommand) {
+                lastAutoActionMs = 0L
+            }
             _uiState.update {
                 it.copy(
                     savingConfig = false,
@@ -239,7 +266,18 @@ class CarBleManager(private val context: Context) {
         warmupTargetCmd = null
         warmupTimerScheduled = false
         if (_uiState.value.connected) {
+            awaitingTargetCmd = target
             enqueueAction(PendingAction.Command(target))
+        } else {
+            awaitingTargetCmd = null
+        }
+    }
+
+    private val autoUnlockFollowUpRunnable = Runnable {
+        autoUnlockFollowUpScheduled = false
+        val st = _uiState.value
+        if (st.connected && st.autoKeyEnabled && st.valetMinutesRemaining == 0) {
+            enqueueAction(PendingAction.Command(CarCommand.UNLOCK))
         }
     }
 
@@ -308,7 +346,9 @@ class CarBleManager(private val context: Context) {
                     boardBackupSynced = false
                     initialSyncDone = false
                     readingChallenge = false
+                    readingRssi = false
                     waitingAck = false
+                    mainHandler.removeCallbacks(rssiReadTimeoutRunnable)
                     cancelWarmupLocked()
                     resetAutoTimers()
 
@@ -323,6 +363,7 @@ class CarBleManager(private val context: Context) {
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     mainHandler.removeCallbacks(connectTimeoutRunnable)
                     mainHandler.removeCallbacks(rssiPollRunnable)
+                    mainHandler.removeCallbacks(rssiReadTimeoutRunnable)
                     mainHandler.removeCallbacks(ackTimeoutRunnable)
                     mainHandler.removeCallbacks(flushRetryRunnable)
                     cancelWarmupLocked()
@@ -333,6 +374,7 @@ class CarBleManager(private val context: Context) {
                     latestChallenge = null
                     waitingAck = false
                     readingChallenge = false
+                    readingRssi = false
                     initialSyncDone = false
                     pendingActions.clear()
                     rssiSamples.clear()
@@ -463,9 +505,13 @@ class CarBleManager(private val context: Context) {
             mainHandler.post {
                 if (g !== gatt) return@post
                 if (status != BluetoothGatt.GATT_SUCCESS) {
+                    val hadInFlightCommand = warmupTargetCmd != null || awaitingTargetCmd != null
                     mainHandler.removeCallbacks(ackTimeoutRunnable)
                     waitingAck = false
                     cancelWarmupLocked()
+                    if (hadInFlightCommand) {
+                        lastAutoActionMs = 0L
+                    }
                     _uiState.update {
                         it.copy(
                             savingConfig = false,
@@ -478,15 +524,21 @@ class CarBleManager(private val context: Context) {
         }
 
         override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                mainHandler.post {
-                    if (g !== gatt) return@post
+            mainHandler.post {
+                if (g !== gatt) return@post
+                readingRssi = false
+                mainHandler.removeCallbacks(rssiReadTimeoutRunnable)
+                if (status == BluetoothGatt.GATT_SUCCESS) {
                     rssiSamples.addLast(rssi)
                     if (rssiSamples.size > 3) rssiSamples.removeFirst()
                     val avg = rssiSamples.average().toInt()
                     if (_uiState.value.phoneRssiAvg != avg) {
                         _uiState.update { it.copy(phoneRssiAvg = avg) }
                     }
+                }
+                if (pendingActions.isNotEmpty()) {
+                    flushActionQueue()
+                } else {
                     evaluateAppAutoKey()
                 }
             }
@@ -539,7 +591,7 @@ class CarBleManager(private val context: Context) {
     private fun requestFreshChallenge() {
         val g = gatt ?: return
         val c = challengeChar ?: return
-        if (!initialSyncDone || waitingAck || readingChallenge) return
+        if (!initialSyncDone || waitingAck || readingChallenge || readingRssi) return
         readingChallenge = true
         if (!g.readCharacteristic(c)) {
             readingChallenge = false
@@ -554,13 +606,17 @@ class CarBleManager(private val context: Context) {
 
     private fun cancelWarmupLocked() {
         mainHandler.removeCallbacks(warmupDispatchRunnable)
+        mainHandler.removeCallbacks(autoUnlockFollowUpRunnable)
         warmupTargetCmd = null
+        awaitingTargetCmd = null
         warmupTimerScheduled = false
+        autoUnlockFollowUpPending = false
+        autoUnlockFollowUpScheduled = false
     }
 
     /**
      * 스마트키 전원이 꺼져 있는 콜드 상태(keyPowerOn != true)에서 RF 버튼 명령을 보낼 때
-     * 먼저 KEY_POWER_ON을 전송하고 900ms 부팅 안정화 대기 후 본 명령을 전송합니다.
+     * 먼저 KEY_POWER_ON을 전송하고 1400ms 부팅 안정화 대기 후 본 명령을 전송합니다.
      */
     private fun requestCarCommand(cmd: CarCommand) {
         val needsRfPower = cmd == CarCommand.UNLOCK ||
@@ -583,10 +639,13 @@ class CarBleManager(private val context: Context) {
 
         val isPowerAlreadyOn = _uiState.value.status?.keyPowerOn == true
         if (isPowerAlreadyOn) {
+            awaitingTargetCmd = cmd
             enqueueAction(PendingAction.Command(cmd))
         } else {
             warmupTargetCmd = cmd
+            awaitingTargetCmd = null
             warmupTimerScheduled = false
+            unconfirmedWarmupPowerOn = true
             _uiState.update { it.copy(lastMessage = "${cmd.label} 준비 중...") }
             enqueueAction(PendingAction.Command(CarCommand.KEY_POWER_ON))
         }
@@ -658,9 +717,14 @@ class CarBleManager(private val context: Context) {
                     if (pendingActions.isNotEmpty()) {
                         flushActionQueue()
                     } else if (warmupTargetCmd != null && !warmupTimerScheduled) {
-                        // KEY_POWER_ON 완료 후 새 Challenge 확보 -> 900ms 부팅 안정화 뒤 본 명령 발사
+                        // KEY_POWER_ON 완료 후 새 Challenge 확보 -> 1400ms 부팅 안정화 뒤 본 명령 발사
                         warmupTimerScheduled = true
                         mainHandler.postDelayed(warmupDispatchRunnable, KEY_COLD_BOOT_DELAY_MS)
+                    } else if (autoUnlockFollowUpPending && awaitingTargetCmd == null && !autoUnlockFollowUpScheduled) {
+                        // 자동 열림 1차 UNLOCK 완료 직후 500ms 뒤 확인 신호 1회 추가 전송 (차체 차폐/슬립 누락 방지)
+                        autoUnlockFollowUpPending = false
+                        autoUnlockFollowUpScheduled = true
+                        mainHandler.postDelayed(autoUnlockFollowUpRunnable, AUTO_UNLOCK_FOLLOWUP_DELAY_MS)
                     }
                 }
             }
@@ -691,36 +755,79 @@ class CarBleManager(private val context: Context) {
 
             CarNokeyProtocol.STATUS_UUID -> {
                 val status = CarNokeyProtocol.parseStatus(bytes) ?: return
-                val warmingCmd = warmupTargetCmd
-                if (warmingCmd != null) {
-                    // 예열 단계에서는 실제 본 명령 완료 전까지 화면 상태를 성급히 바꾸지 않음
+                val lastCmdEnum = CarCommand.fromCode(status.lastCmd)
+
+                // 실제 RF 명령 또는 전원 OFF가 정상 실행되었으면 미확정 예열 상태 해제
+                if (status.lastResult == CommandResult.OK && (
+                        lastCmdEnum == CarCommand.UNLOCK ||
+                        lastCmdEnum == CarCommand.LOCK ||
+                        lastCmdEnum == CarCommand.REMOTE_START ||
+                        lastCmdEnum == CarCommand.TRUNK ||
+                        lastCmdEnum == CarCommand.KEY_POWER_OFF
+                    )
+                ) {
+                    unconfirmedWarmupPowerOn = false
+                    if (lastCmdEnum != CarCommand.UNLOCK) {
+                        manualPowerOnActive = false
+                    }
+                    if (awaitingTargetCmd == lastCmdEnum) {
+                        awaitingTargetCmd = null
+                    }
+                } else if (awaitingTargetCmd != null && lastCmdEnum == awaitingTargetCmd) {
+                    // BUSY/재시도 등 결과 수신 시에도 대기 해제
+                    awaitingTargetCmd = null
+                }
+
+                val inFlightCmd = warmupTargetCmd ?: awaitingTargetCmd
+                if (inFlightCmd != null) {
+                    // 예열 및 본 명령 완료 전까지는 보드가 KEY_POWER_ON만으로 보낸 UNLOCKED_READY로 화면을 바꾸지 않음
                     val preservedState = _uiState.value.status?.state ?: CarState.LOCKED_IDLE
                     _uiState.update {
                         it.copy(
                             status = status.copy(state = preservedState),
                             savingConfig = false,
-                            lastMessage = "${warmingCmd.label} 준비 중..."
+                            lastMessage = "${inFlightCmd.label} 준비 중..."
                         )
                     }
                     return
                 }
-                val lastLabel = when (status.lastCmd) {
+
+                // KEY_POWER_ON(0x05)만 실행되고 실제 UNLOCK(0x01) 버튼이 눌리지 않은 유령 열림 상태 보정
+                val isPowerOnlyGhostUnlock = status.state == CarState.UNLOCKED_READY &&
+                    _uiState.value.valetMinutesRemaining == 0 &&
+                    !manualPowerOnActive &&
+                    (unconfirmedWarmupPowerOn || lastCmdEnum == CarCommand.KEY_POWER_ON)
+                val effectiveStatus = if (isPowerOnlyGhostUnlock) {
+                    status.copy(state = CarState.LOCKED_IDLE)
+                } else {
+                    status
+                }
+
+                val lastLabel = when (effectiveStatus.lastCmd) {
                     (CarNokeyProtocol.CMD_SET_CONFIG.toInt() and 0xFF) -> "설정 동기화"
-                    else -> CarCommand.fromCode(status.lastCmd)?.label ?: ""
+                    else -> lastCmdEnum?.label ?: ""
                 }
                 _uiState.update {
                     it.copy(
-                        status = status,
+                        status = effectiveStatus,
                         savingConfig = false,
                         lastMessage = if (lastLabel.isNotBlank()) {
-                            "$lastLabel · ${status.lastResult.label}"
+                            "$lastLabel · ${effectiveStatus.lastResult.label}"
                         } else {
                             it.lastMessage
                         }
                     )
                 }
                 if (initialSyncDone) {
-                    evaluateAppAutoKey()
+                    if (!waitingAck && latestChallenge != null &&
+                        autoUnlockFollowUpPending && awaitingTargetCmd == null && !autoUnlockFollowUpScheduled
+                    ) {
+                        autoUnlockFollowUpPending = false
+                        autoUnlockFollowUpScheduled = true
+                        mainHandler.postDelayed(autoUnlockFollowUpRunnable, AUTO_UNLOCK_FOLLOWUP_DELAY_MS)
+                    } else {
+                        evaluateAppAutoKey()
+                    }
                 }
             }
         }
@@ -733,7 +840,11 @@ class CarBleManager(private val context: Context) {
             resetAutoTimers()
             return
         }
-        if (waitingAck || warmupTargetCmd != null || pendingActions.isNotEmpty()) return
+        if (waitingAck || readingRssi || warmupTargetCmd != null ||
+            awaitingTargetCmd != null || autoUnlockFollowUpScheduled || pendingActions.isNotEmpty()
+        ) {
+            return
+        }
 
         val rssi = activeRssi(st)
         if (rssi <= -120) {
@@ -773,6 +884,7 @@ class CarBleManager(private val context: Context) {
                 if ((now - unlockCondSinceMs) >= st.unlockHoldSec * 1000L) {
                     unlockCondSinceMs = 0L
                     lastAutoActionMs = now
+                    autoUnlockFollowUpPending = true
                     requestCarCommand(CarCommand.UNLOCK)
                 }
             } else {
@@ -855,6 +967,7 @@ class CarBleManager(private val context: Context) {
     fun reconnect() {
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         mainHandler.removeCallbacks(rssiPollRunnable)
+        mainHandler.removeCallbacks(rssiReadTimeoutRunnable)
         mainHandler.removeCallbacks(rescanRunnable)
         mainHandler.removeCallbacks(ackTimeoutRunnable)
         mainHandler.removeCallbacks(flushRetryRunnable)
@@ -863,6 +976,7 @@ class CarBleManager(private val context: Context) {
         boardBackupSynced = false
         initialSyncDone = false
         readingChallenge = false
+        readingRssi = false
         latestChallenge = null
         waitingAck = false
         pendingActions.clear()
@@ -902,13 +1016,18 @@ class CarBleManager(private val context: Context) {
         }
         // 수동 잠금 / 전원 OFF / 근접 원격시동 직후에는 자동 열림 안전 대기
         if (cmd == CarCommand.LOCK || cmd == CarCommand.KEY_POWER_OFF) {
+            manualPowerOnActive = false
             resetAutoTimers()
             lastAutoActionMs = SystemClock.elapsedRealtime()
             setManualDisarmed(true)
             _uiState.update { it.copy(autoUnlockArmed = false) }
         } else if (cmd == CarCommand.UNLOCK) {
             setManualDisarmed(false)
+        } else if (cmd == CarCommand.KEY_POWER_ON) {
+            manualPowerOnActive = true
+            unconfirmedWarmupPowerOn = false
         } else if (cmd == CarCommand.REMOTE_START) {
+            manualPowerOnActive = false
             val rssi = activeRssi(_uiState.value)
             if (rssi > _uiState.value.lockRssiThreshold) {
                 resetAutoTimers()
@@ -989,7 +1108,7 @@ class CarBleManager(private val context: Context) {
 
     private fun flushActionQueue() {
         mainHandler.removeCallbacks(flushRetryRunnable)
-        if (!initialSyncDone || waitingAck || readingChallenge) return
+        if (!initialSyncDone || waitingAck || readingChallenge || readingRssi) return
         val action = pendingActions.pollFirst() ?: return
         val challenge = latestChallenge
         if (challenge == null) {
@@ -1038,10 +1157,10 @@ class CarBleManager(private val context: Context) {
         }
 
         if (!started) {
-            // 직전 readRemoteRssi 등으로 GATT가 일시 Busy인 경우 Challenge를 보존하고 짧게 재시도
+            // GATT가 일시 Busy인 경우 Challenge를 보존하고 넉넉히 재시도
             if (action.retries < MAX_WRITE_RETRIES) {
                 pendingActions.addFirst(action.withIncrementedRetry())
-                mainHandler.postDelayed(flushRetryRunnable, 120L)
+                mainHandler.postDelayed(flushRetryRunnable, 150L)
             } else {
                 _uiState.update {
                     it.copy(
@@ -1063,12 +1182,14 @@ class CarBleManager(private val context: Context) {
 
     fun close() {
         mainHandler.removeCallbacks(rssiPollRunnable)
+        mainHandler.removeCallbacks(rssiReadTimeoutRunnable)
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         mainHandler.removeCallbacks(rescanRunnable)
         mainHandler.removeCallbacks(boostTimeoutRunnable)
         mainHandler.removeCallbacks(scanRefreshRunnable)
         mainHandler.removeCallbacks(ackTimeoutRunnable)
         mainHandler.removeCallbacks(flushRetryRunnable)
+        cancelWarmupLocked()
         stopScan()
         closeGattLocked()
     }
@@ -1100,8 +1221,10 @@ class CarBleManager(private val context: Context) {
         private const val MIN_AUTO_CONNECT_FLOOR_DBM = -95
         private const val MIN_AUTO_CONNECT_CEIL_DBM = -88
         private const val ACK_TIMEOUT_MS = 8_500L
-        private const val KEY_COLD_BOOT_DELAY_MS = 900L
-        private const val MAX_WRITE_RETRIES = 6
+        private const val RSSI_READ_TIMEOUT_MS = 2_200L
+        private const val KEY_COLD_BOOT_DELAY_MS = 1_400L
+        private const val AUTO_UNLOCK_FOLLOWUP_DELAY_MS = 500L
+        private const val MAX_WRITE_RETRIES = 12
         private const val INITIAL_REMOTE_ARM_WAIT_MS = 5_000L
         private const val MANUAL_DISARM_CLEAR_DISCONNECT_MS = 10_000L
         private const val RSSI_POLL_AUTO_MS = 1_000L

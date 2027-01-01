@@ -1,20 +1,24 @@
 /**
  * Zepp 계정 로그인 및 외부 클라우드 업로드 없이(PSK 유출 0%)
- * 로컬 Wi-Fi(zpkd1://) QR 코드로 Amazfit Bip 6 시계에 즉시 설치하는 서버
+ * 정식 BuildMode.PREVIEW 패키지를 빌드해 로컬 Wi-Fi(zpkd1://) QR로 서빙하는 스크립트
  */
 const fs = require('fs')
 const path = require('path')
-const http = require('http')
 const os = require('os')
-const { execSync } = require('child_process')
 
-const jszipPath = require.resolve('jszip', {
-  paths: [path.join(__dirname, '..', 'node_modules', '@zeppos', 'zeus-cli')]
-})
+const appUtilsPath = path.join(
+  __dirname,
+  '..',
+  'node_modules',
+  '@zeppos',
+  'zeus-cli',
+  'private-modules',
+  'zeppos-app-utils'
+)
 const qrPath = require.resolve('qrcode-terminal', {
   paths: [path.join(__dirname, '..', 'node_modules', '@zeppos', 'zeus-cli')]
 })
-const JSZip = require(jszipPath)
+const appUtils = require(appUtilsPath)
 const qrcode = require(qrPath)
 
 function pickLanIp() {
@@ -27,7 +31,11 @@ function pickLanIp() {
       }
     }
   }
-  const preferred = candidates.find((ip) => ip.startsWith('192.168.') || ip.startsWith('10.'))
+  // 192.168.0.x 등 실제 공유기 대역 우선 선택 (WSL/Hyper-V 가상 어댑터 제외)
+  const preferred =
+    candidates.find((ip) => ip.startsWith('192.168.0.') || ip.startsWith('192.168.1.')) ||
+    candidates.find((ip) => ip.startsWith('192.168.')) ||
+    candidates.find((ip) => ip.startsWith('10.'))
   return preferred || candidates[0] || '127.0.0.1'
 }
 
@@ -39,56 +47,45 @@ async function main() {
     process.exit(1)
   }
 
-  console.log('[1/2] Amazfit Bip 6 워치 패키지 로컬 빌드 중...')
-  execSync('npx zeus build', { cwd: rootDir, stdio: 'inherit' })
+  const appJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'app.json'), 'utf8'))
+  const bip6Sources = [9765120, 9765121, 10158337]
 
-  const distDir = path.join(rootDir, 'dist')
-  const zabFiles = fs
-    .readdirSync(distDir)
-    .filter((f) => f.endsWith('.zab'))
-    .map((f) => ({ name: f, mtime: fs.statSync(path.join(distDir, f)).mtimeMs }))
-    .sort((a, b) => b.mtime - a.mtime)
+  console.log('[1/2] Amazfit Bip 6 프리뷰 전용(BuildMode.PREVIEW) 패키지 빌드 중...')
+  const { buildSupportV3Config, previewBuild, BuildMode } = appUtils.modules
 
-  if (!zabFiles.length) {
-    throw new Error('dist 폴더에서 .zab 빌드 산출물을 찾을 수 없습니다.')
-  }
-
-  const zabFull = path.join(distDir, zabFiles[0].name)
-  const zabZip = await JSZip.loadAsync(fs.readFileSync(zabFull))
-  const zpkNames = Object.keys(zabZip.files).filter((f) => !f.endsWith('/') && f.endsWith('.zpk'))
-  if (!zpkNames.length) {
-    throw new Error('.zab 내부에 .zpk 패키지가 없습니다.')
-  }
-
-  const zpkBuffer = await zabZip.file(zpkNames[0]).async('nodebuffer')
-  const urlPath = '/dist/carnokey-bip6.zip'
-
-  const server = http.createServer((req, res) => {
-    const reqPath = (req.url || '').split('?')[0]
-    if (req.method === 'GET' && reqPath === urlPath) {
-      console.log(`[다운로드] 스마트폰 Zepp 앱에서 워치 패키지를 가져가는 중... (${zpkBuffer.length} bytes)`)
-      res.writeHead(200, {
-        'Content-Type': 'application/zip',
-        'Content-Length': zpkBuffer.length
-      })
-      res.end(zpkBuffer)
-    } else {
-      res.writeHead(404)
-      res.end('Not Found')
-    }
+  const zabFileName = await buildSupportV3Config(rootDir, BuildMode.PREVIEW, {
+    sources: bip6Sources,
+    renameWithAppId: appJson.app.appId
   })
+
+  if (!zabFileName) {
+    throw new Error('프리뷰 패키지 빌드에 실패했습니다.')
+  }
 
   const hostArg = process.argv.find((a) => a.startsWith('--host='))
   const lanIp = hostArg ? hostArg.split('=')[1] : pickLanIp()
 
-  server.listen(0, '0.0.0.0', () => {
-    const port = server.address().port
-    const zpkUrl = `zpkd1://${lanIp}:${port}${urlPath}`
-    console.log('\n[2/2] 준비 완료! 스마트폰 Zepp 앱 -> 프로필 -> Amazfit Bip 6 -> 개발자 모드 -> 미니 프로그램 -> [스캔]으로 아래 QR을 찍으세요:\n')
-    qrcode.generate(zpkUrl, { small: true })
-    console.log(`\n로컬 전송 주소: ${zpkUrl}`)
-    console.log('(외부 클라우드 업로드 없음 · 설치 완료 후 Ctrl+C로 종료하세요)')
-  })
+  const previewRes = await previewBuild(
+    rootDir,
+    { local: true, host: lanIp },
+    `./dist/${zabFileName}`,
+    appJson.app.appType,
+    'preview'
+  )
+
+  console.log('\n[2/2] 프리뷰 패키지 준비 완료! Zepp 앱 -> 프로필 -> Amazfit Bip 6 -> 개발자 모드 -> 미니 프로그램 -> [스캔]으로 찍으세요:\n')
+  qrcode.generate(previewRes.url, { small: true })
+  console.log(`\n로컬 프리뷰 주소: ${previewRes.url}`)
+  console.log('(정식 Preview 모드 패키지 · 설치 완료 후 Ctrl+C로 종료하세요)')
+
+  const shutdown = async () => {
+    if (previewRes && previewRes.close) {
+      await previewRes.close()
+    }
+    process.exit(0)
+  }
+  process.once('SIGINT', shutdown)
+  process.once('SIGTERM', shutdown)
 }
 
 main().catch((err) => {

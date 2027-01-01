@@ -40,9 +40,15 @@ class AutoKeyForegroundService : Service() {
         super.onCreate()
         createNotificationChannel()
         bleManager = CarBleManager(this)
-        val initialState = CarUiState()
+        val initialState = bleManager.uiState.value
         lastNotifText = formatNotificationText(initialState)
-        startForeground(NOTIFICATION_ID, buildNotification(initialState))
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification(initialState))
+        } catch (_: Exception) {
+            // Android 14/15 권한 미충족 예외 방어
+            stopSelf()
+            return
+        }
 
         serviceScope.launch {
             bleManager.uiState.collectLatest { state ->
@@ -57,8 +63,8 @@ class AutoKeyForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!bleManager.uiState.value.connected) {
-            bleManager.startScan(forceRestart = true)
+        if (::bleManager.isInitialized && !bleManager.uiState.value.connected) {
+            bleManager.startScan(forceRestart = false)
         }
         return START_STICKY
     }
@@ -67,7 +73,9 @@ class AutoKeyForegroundService : Service() {
 
     override fun onDestroy() {
         serviceScope.cancel()
-        bleManager.close()
+        if (::bleManager.isInitialized) {
+            bleManager.close()
+        }
         super.onDestroy()
     }
 

@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -18,6 +19,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 import com.carnokey.app.BuildConfig
 import com.carnokey.app.protocol.CarNokeyProtocol
 import com.carnokey.app.protocol.CarNokeyProtocol.CarCommand
@@ -42,7 +44,6 @@ data class CarUiState(
     val lockHoldSec: Int = CarBleManager.DEFAULT_LOCK_HOLD_SEC,
     val usePhoneRssi: Boolean = true,
     val autoUnlockArmed: Boolean = false,
-    val autoHint: String = "",
     val valetMinutesRemaining: Int = 0,
     val configSynced: Boolean = false,
     val savingConfig: Boolean = false,
@@ -53,17 +54,29 @@ data class CarUiState(
 )
 
 private sealed class PendingAction {
-    data class Command(val cmd: CarCommand) : PendingAction()
+    data class Command(val cmd: CarCommand, val retryCount: Int = 0) : PendingAction()
     data class Config(
         val autoEnabled: Boolean,
         val unlockRssiDbm: Int,
         val lockRssiDbm: Int,
-        val valetMin: Int
+        val valetMin: Int,
+        val retryCount: Int = 0
     ) : PendingAction()
+
+    fun withIncrementedRetry(): PendingAction = when (this) {
+        is Command -> copy(retryCount = retryCount + 1)
+        is Config -> copy(retryCount = retryCount + 1)
+    }
+
+    val retries: Int
+        get() = when (this) {
+            is Command -> retryCount
+            is Config -> retryCount
+        }
 }
 
 /**
- * BLE 스캔 · 연결 · Challenge-Response 인증 큐 · 앱 정밀 자동 열림/잠금(보드 끊김 25초 백업) 관리자
+ * BLE 스캔 · 연결 · 단일 스레드 GATT 직렬화 큐 · 앱 정밀 자동 열림/잠금(보드 끊김 25초 백업) 관리자
  */
 @SuppressLint("MissingPermission")
 class CarBleManager(private val context: Context) {
@@ -83,12 +96,18 @@ class CarBleManager(private val context: Context) {
 
     private var latestChallenge: ChallengePacket? = null
     private val pendingActions = ArrayDeque<PendingAction>()
-    private var waitingAck = false
-    private val rssiSamples = ArrayDeque<Int>()
     private val enableNotifyQueue = ArrayDeque<BluetoothGattCharacteristic>()
+    private val initialReadQueue = ArrayDeque<BluetoothGattCharacteristic>()
+    private val rssiSamples = ArrayDeque<Int>()
 
-    // 앱 정밀 자동 열림·잠금 상태 추적
-    private var disconnectedOnceAfterConnect = false
+    private var initialSyncDone = false
+    private var readingChallenge = false
+    private var waitingAck = false
+
+    // 앱 정밀 자동 열림·잠금 상태 추적 (모두 mainHandler 스레드에서 접근)
+    private var hasConnectedBefore = false
+    private var lastDisconnectedAtElapsedMs = SystemClock.elapsedRealtime()
+    private var disarmedByManualAction = prefs.getBoolean(KEY_MANUAL_DISARMED, false)
     private var unlockCondSinceMs = 0L
     private var lockCondSinceMs = 0L
     private var armFarCondSinceMs = 0L
@@ -118,9 +137,15 @@ class CarBleManager(private val context: Context) {
             unlockHoldSec = unlockHold,
             lockHoldSec = lockHold,
             usePhoneRssi = usePhone,
-            autoUnlockArmed = false,
-            autoHint = if (auto) "차량 연결 대기 중" else "수동 모드"
+            autoUnlockArmed = false
         )
+    }
+
+    private fun setManualDisarmed(disarmed: Boolean) {
+        if (disarmedByManualAction != disarmed) {
+            disarmedByManualAction = disarmed
+            prefs.edit().putBoolean(KEY_MANUAL_DISARMED, disarmed).apply()
+        }
     }
 
     private fun activeRssi(state: CarUiState): Int {
@@ -135,7 +160,10 @@ class CarBleManager(private val context: Context) {
         override fun run() {
             val activeGatt = gatt
             if (activeGatt != null && _uiState.value.connected) {
-                activeGatt.readRemoteRssi()
+                // 초기 Read나 명령/설정 Write 응답 대기 중에는 GATT 충돌을 피하기 위해 RSSI 요청을 한 박자 건너뜀
+                if (initialSyncDone && !waitingAck && !readingChallenge && pendingActions.isEmpty()) {
+                    activeGatt.readRemoteRssi()
+                }
                 evaluateAppAutoKey()
                 val nextDelay = if (_uiState.value.autoKeyEnabled) RSSI_POLL_AUTO_MS else RSSI_POLL_MANUAL_MS
                 mainHandler.postDelayed(this, nextDelay)
@@ -156,8 +184,9 @@ class CarBleManager(private val context: Context) {
     }
 
     private val connectTimeoutRunnable = Runnable {
-        if (!_uiState.value.connected) {
+        if (!_uiState.value.connected || !initialSyncDone) {
             closeGattLocked()
+            lastDisconnectedAtElapsedMs = SystemClock.elapsedRealtime()
             _uiState.update {
                 it.copy(
                     connected = false,
@@ -166,29 +195,51 @@ class CarBleManager(private val context: Context) {
                     phoneRssiAvg = -127,
                     status = null,
                     valetMinutesRemaining = 0,
-                    statusText = "검색 중",
-                    autoHint = if (it.autoKeyEnabled) "차량 연결 대기 중" else "수동 모드"
+                    statusText = "검색 중"
                 )
             }
             scheduleRescan(1500L)
         }
     }
 
+    private val ackTimeoutRunnable = Runnable {
+        if (waitingAck) {
+            waitingAck = false
+            readingChallenge = false
+            _uiState.update {
+                it.copy(
+                    savingConfig = false,
+                    lastMessage = "응답 지연 · 재동기화 중"
+                )
+            }
+            requestFreshChallenge()
+        }
+    }
+
+    private val flushRetryRunnable = Runnable {
+        flushActionQueue()
+    }
+
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            mainHandler.removeCallbacks(rescanRunnable)
-            mainHandler.removeCallbacks(boostTimeoutRunnable)
-            stopScan()
-            closeGattLocked()
-            _uiState.update { it.copy(statusText = "연결 중") }
-            mainHandler.removeCallbacks(connectTimeoutRunnable)
-            mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
-            gatt = result.device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            mainHandler.post {
+                if (_uiState.value.connected || gatt != null) return@post
+                mainHandler.removeCallbacks(rescanRunnable)
+                mainHandler.removeCallbacks(boostTimeoutRunnable)
+                stopScan()
+                closeGattLocked()
+                _uiState.update { it.copy(statusText = "연결 중") }
+                mainHandler.removeCallbacks(connectTimeoutRunnable)
+                mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
+                gatt = result.device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            }
         }
 
         override fun onScanFailed(errorCode: Int) {
-            _uiState.update { it.copy(scanning = false, statusText = "검색 실패 ($errorCode)") }
-            scheduleRescan(5000L)
+            mainHandler.post {
+                _uiState.update { it.copy(scanning = false, statusText = "검색 실패 ($errorCode)") }
+                scheduleRescan(5000L)
+            }
         }
     }
 
@@ -203,34 +254,57 @@ class CarBleManager(private val context: Context) {
                     mainHandler.removeCallbacks(rescanRunnable)
                     mainHandler.removeCallbacks(connectTimeoutRunnable)
                     mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
+
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val disconnectedMs = nowElapsed - lastDisconnectedAtElapsedMs
+
+                    // 수동 잠금 후 실제로 10초 이상 연결이 끊겼다가 다시 붙은 경우 원거리 이탈 후 재접근으로 간주해 해제
+                    if (disarmedByManualAction && disconnectedMs >= MANUAL_DISARM_CLEAR_DISCONNECT_MS) {
+                        setManualDisarmed(false)
+                    }
+
+                    // 1) 수동 잠금 직후 근접 상태면 미무장 유지
+                    // 2) 앱 시작 직후 5초 이내 즉시 붙은 경우(차 옆에서 설치/재실행) 불시 열림 방지를 위해 미무장
+                    // 3) 5초 이상 원거리 미연결 대기하다가 차에 접근해 붙었거나, 재연결인 경우 즉시 자동 열림 무장
+                    val armedOnConnect = when {
+                        disarmedByManualAction -> false
+                        hasConnectedBefore -> true
+                        disconnectedMs >= INITIAL_REMOTE_ARM_WAIT_MS -> true
+                        else -> false
+                    }
+
+                    hasConnectedBefore = true
                     boardBackupSynced = false
+                    initialSyncDone = false
+                    readingChallenge = false
+                    waitingAck = false
                     resetAutoTimers()
-                    val armedOnConnect = disconnectedOnceAfterConnect
+
                     _uiState.update {
                         it.copy(
                             connected = true,
                             statusText = "동기화 중",
-                            autoUnlockArmed = armedOnConnect,
-                            autoHint = if (!it.autoKeyEnabled) {
-                                "수동 모드"
-                            } else if (armedOnConnect) {
-                                "신호 측정 중 · 열림 준비됨"
-                            } else {
-                                "안전 대기 중 · 멀어지면 활성화"
-                            }
+                            autoUnlockArmed = armedOnConnect
                         )
                     }
                     g.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     mainHandler.removeCallbacks(connectTimeoutRunnable)
                     mainHandler.removeCallbacks(rssiPollRunnable)
+                    mainHandler.removeCallbacks(ackTimeoutRunnable)
+                    mainHandler.removeCallbacks(flushRetryRunnable)
                     closeGattLocked()
-                    disconnectedOnceAfterConnect = true
+
+                    lastDisconnectedAtElapsedMs = SystemClock.elapsedRealtime()
                     boardBackupSynced = false
                     latestChallenge = null
                     waitingAck = false
+                    readingChallenge = false
+                    initialSyncDone = false
+                    pendingActions.clear()
                     rssiSamples.clear()
                     resetAutoTimers()
+
                     _uiState.update {
                         it.copy(
                             connected = false,
@@ -239,9 +313,8 @@ class CarBleManager(private val context: Context) {
                             phoneRssiAvg = -127,
                             status = null,
                             valetMinutesRemaining = 0,
-                            autoUnlockArmed = true,
-                            statusText = "검색 중",
-                            autoHint = if (it.autoKeyEnabled) "연결 끊김 · 재접근 시 자동 열림 준비" else "수동 모드"
+                            autoUnlockArmed = !disarmedByManualAction,
+                            statusText = "검색 중"
                         )
                     }
                     scheduleRescan(1500L)
@@ -255,16 +328,19 @@ class CarBleManager(private val context: Context) {
                     g.close()
                     return@post
                 }
-                mainHandler.removeCallbacks(connectTimeoutRunnable)
                 if (status != BluetoothGatt.GATT_SUCCESS) {
+                    mainHandler.removeCallbacks(connectTimeoutRunnable)
                     closeGattLocked()
+                    lastDisconnectedAtElapsedMs = SystemClock.elapsedRealtime()
                     _uiState.update { it.copy(connected = false, statusText = "연결 오류 ($status)") }
                     scheduleRescan(2000L)
                     return@post
                 }
                 val service = g.getService(CarNokeyProtocol.SERVICE_UUID)
                 if (service == null) {
+                    mainHandler.removeCallbacks(connectTimeoutRunnable)
                     closeGattLocked()
+                    lastDisconnectedAtElapsedMs = SystemClock.elapsedRealtime()
                     _uiState.update { it.copy(connected = false, statusText = "장치를 찾을 수 없음") }
                     scheduleRescan(2000L)
                     return@post
@@ -280,27 +356,35 @@ class CarBleManager(private val context: Context) {
                 statusChar?.let { enableNotifyQueue.add(it) }
                 configChar?.let { enableNotifyQueue.add(it) }
 
+                initialReadQueue.clear()
+                challengeChar?.let { initialReadQueue.add(it) }
+                configChar?.let { initialReadQueue.add(it) }
+                statusChar?.let { initialReadQueue.add(it) }
+
                 _uiState.update { it.copy(statusText = "연결됨") }
                 enableNextNotification(g)
-                mainHandler.removeCallbacks(rssiPollRunnable)
-                mainHandler.postDelayed(rssiPollRunnable, RSSI_POLL_AUTO_MS)
             }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             mainHandler.post {
                 if (g !== gatt) return@post
-                enableNextNotification(g)
-                if (enableNotifyQueue.isEmpty()) {
-                    challengeChar?.let { g.readCharacteristic(it) }
+                if (enableNotifyQueue.isNotEmpty()) {
+                    enableNextNotification(g)
+                } else {
+                    readNextInitialCharacteristic(g)
                 }
             }
         }
 
         @Deprecated("Deprecated in API 33")
         override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                handleCharacteristicValue(g, characteristic.uuid, characteristic.value ?: return, fromRead = true)
+            @Suppress("DEPRECATION")
+            val copy = characteristic.value?.copyOf()
+            val uuid = characteristic.uuid
+            mainHandler.post {
+                if (g !== gatt) return@post
+                onCharacteristicReadInternal(g, uuid, copy, status)
             }
         }
 
@@ -310,14 +394,23 @@ class CarBleManager(private val context: Context) {
             value: ByteArray,
             status: Int
         ) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                handleCharacteristicValue(g, characteristic.uuid, value, fromRead = true)
+            val copy = value.copyOf()
+            val uuid = characteristic.uuid
+            mainHandler.post {
+                if (g !== gatt) return@post
+                onCharacteristicReadInternal(g, uuid, copy, status)
             }
         }
 
         @Deprecated("Deprecated in API 33")
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            handleCharacteristicValue(g, characteristic.uuid, characteristic.value ?: return, fromRead = false)
+            @Suppress("DEPRECATION")
+            val copy = characteristic.value?.copyOf() ?: return
+            val uuid = characteristic.uuid
+            mainHandler.post {
+                if (g !== gatt) return@post
+                handleCharacteristicValue(uuid, copy)
+            }
         }
 
         override fun onCharacteristicChanged(
@@ -325,17 +418,27 @@ class CarBleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            handleCharacteristicValue(g, characteristic.uuid, value, fromRead = false)
+            val copy = value.copyOf()
+            val uuid = characteristic.uuid
+            mainHandler.post {
+                if (g !== gatt) return@post
+                handleCharacteristicValue(uuid, copy)
+            }
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                waitingAck = false
-                _uiState.update {
-                    it.copy(
-                        savingConfig = false,
-                        lastMessage = "전송 실패 (status=$status)"
-                    )
+            mainHandler.post {
+                if (g !== gatt) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    mainHandler.removeCallbacks(ackTimeoutRunnable)
+                    waitingAck = false
+                    _uiState.update {
+                        it.copy(
+                            savingConfig = false,
+                            lastMessage = "전송 실패 (status=$status)"
+                        )
+                    }
+                    requestFreshChallenge()
                 }
             }
         }
@@ -343,13 +446,69 @@ class CarBleManager(private val context: Context) {
         override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 mainHandler.post {
+                    if (g !== gatt) return@post
                     rssiSamples.addLast(rssi)
                     if (rssiSamples.size > 3) rssiSamples.removeFirst()
                     val avg = rssiSamples.average().toInt()
-                    _uiState.update { it.copy(phoneRssiAvg = avg) }
+                    if (_uiState.value.phoneRssiAvg != avg) {
+                        _uiState.update { it.copy(phoneRssiAvg = avg) }
+                    }
                     evaluateAppAutoKey()
                 }
             }
+        }
+    }
+
+    private fun onCharacteristicReadInternal(
+        g: BluetoothGatt,
+        uuid: UUID,
+        bytes: ByteArray?,
+        status: Int
+    ) {
+        if (uuid == CarNokeyProtocol.CHALLENGE_UUID) {
+            readingChallenge = false
+        }
+        if (status == BluetoothGatt.GATT_SUCCESS && bytes != null) {
+            handleCharacteristicValue(uuid, bytes)
+        }
+        if (!initialSyncDone) {
+            readNextInitialCharacteristic(g)
+        } else {
+            flushActionQueue()
+        }
+    }
+
+    private fun readNextInitialCharacteristic(g: BluetoothGatt) {
+        val next = initialReadQueue.pollFirst()
+        if (next != null) {
+            if (next.uuid == CarNokeyProtocol.CHALLENGE_UUID) {
+                readingChallenge = true
+            }
+            val started = g.readCharacteristic(next)
+            if (!started) {
+                readingChallenge = false
+                // 바쁜 경우 짧게 재시도
+                initialReadQueue.addFirst(next)
+                mainHandler.postDelayed({ if (g === gatt) readNextInitialCharacteristic(g) }, 80L)
+            }
+        } else {
+            // 초기 Challenge + Config + Status 순차 Read 모두 완료!
+            mainHandler.removeCallbacks(connectTimeoutRunnable)
+            initialSyncDone = true
+            mainHandler.removeCallbacks(rssiPollRunnable)
+            mainHandler.post(rssiPollRunnable)
+            flushActionQueue()
+            evaluateAppAutoKey()
+        }
+    }
+
+    private fun requestFreshChallenge() {
+        val g = gatt ?: return
+        val c = challengeChar ?: return
+        if (!initialSyncDone || waitingAck || readingChallenge) return
+        readingChallenge = true
+        if (!g.readCharacteristic(c)) {
+            readingChallenge = false
         }
     }
 
@@ -367,6 +526,7 @@ class CarBleManager(private val context: Context) {
         statusChar = null
         configChar = null
         enableNotifyQueue.clear()
+        initialReadQueue.clear()
     }
 
     private fun scheduleRescan(delayMs: Long) {
@@ -375,16 +535,28 @@ class CarBleManager(private val context: Context) {
     }
 
     private fun enableNextNotification(g: BluetoothGatt) {
-        val chr = enableNotifyQueue.pollFirst() ?: return
+        val chr = enableNotifyQueue.pollFirst()
+        if (chr == null) {
+            readNextInitialCharacteristic(g)
+            return
+        }
         g.setCharacteristicNotification(chr, true)
-        val cccd = chr.getDescriptor(CarNokeyProtocol.CCCD_UUID) ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+        val cccd = chr.getDescriptor(CarNokeyProtocol.CCCD_UUID)
+        if (cccd == null) {
+            enableNextNotification(g)
+            return
+        }
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
             cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             @Suppress("DEPRECATION")
             g.writeDescriptor(cccd)
+        }
+        if (!started) {
+            enableNotifyQueue.addFirst(chr)
+            mainHandler.postDelayed({ if (g === gatt) enableNextNotification(g) }, 80L)
         }
     }
 
@@ -399,26 +571,23 @@ class CarBleManager(private val context: Context) {
     }
 
     private fun handleCharacteristicValue(
-        g: BluetoothGatt,
         uuid: UUID,
-        bytes: ByteArray,
-        fromRead: Boolean
+        bytes: ByteArray
     ) {
         when (uuid) {
             CarNokeyProtocol.CHALLENGE_UUID -> {
                 val challenge = CarNokeyProtocol.parseChallenge(bytes) ?: return
                 latestChallenge = challenge
+                mainHandler.removeCallbacks(ackTimeoutRunnable)
                 waitingAck = false
-                if (fromRead && !_uiState.value.configSynced) {
-                    configChar?.let { g.readCharacteristic(it) }
+                if (initialSyncDone) {
+                    flushActionQueue()
                 }
-                flushActionQueue()
             }
 
             CarNokeyProtocol.CONFIG_UUID -> {
                 val cfg = CarNokeyProtocol.parseConfig(bytes) ?: return
                 val cur = _uiState.value
-                // 보드의 백업 임계값(-45/-100)으로 앱 정밀 슬라이더 값을 덮어쓰지 않고 발렛 잔여 시간만 동기화
                 _uiState.update {
                     it.copy(
                         valetMinutesRemaining = cfg.valetMinutesRemaining,
@@ -426,7 +595,6 @@ class CarBleManager(private val context: Context) {
                         savingConfig = false
                     )
                 }
-                // 처음 연결 시 보드 정책과 앱 정책이 다르면 1회 자동 동기화
                 val desiredBoardAuto = cur.autoKeyEnabled
                 val desiredUnlock = if (desiredBoardAuto) -45 else -65
                 val desiredLock = if (desiredBoardAuto) -100 else -85
@@ -458,133 +626,85 @@ class CarBleManager(private val context: Context) {
                         }
                     )
                 }
-                mainHandler.post { evaluateAppAutoKey() }
+                if (initialSyncDone) {
+                    evaluateAppAutoKey()
+                }
             }
         }
     }
 
     private fun evaluateAppAutoKey() {
         val st = _uiState.value
-        val now = System.currentTimeMillis()
-
-        if (!st.connected) return
-        if (!st.autoKeyEnabled) {
+        if (!st.connected || !initialSyncDone) return
+        if (!st.autoKeyEnabled || st.valetMinutesRemaining > 0) {
             resetAutoTimers()
-            updateHint("수동 모드")
             return
         }
-        if (st.valetMinutesRemaining > 0) {
-            resetAutoTimers()
-            updateHint("발렛 유지 중 (${st.valetMinutesRemaining}분 남음)")
-            return
-        }
-        if (waitingAck) return
+        if (waitingAck || pendingActions.isNotEmpty()) return
 
         val rssi = activeRssi(st)
-        val srcLabel = if (st.usePhoneRssi) "폰" else "보드"
         if (rssi <= -120) {
             resetAutoTimers()
-            updateHint("$srcLabel 신호 측정 중...")
             return
         }
 
         val carState = st.status?.state ?: return
         if (carState == CarState.REMOTE_STARTING || carState == CarState.DRIVING) {
             resetAutoTimers()
-            updateHint(if (carState == CarState.DRIVING) "주행 중 · 자동 잠금 대기" else "원격시동 중")
             return
         }
 
-        val cooldownOk = (now - lastAutoActionMs) >= AUTO_COOLDOWN_MS
+        val now = SystemClock.elapsedRealtime()
+        val cooldownOk = lastAutoActionMs == 0L || (now - lastAutoActionMs) >= AUTO_COOLDOWN_MS
 
-        // 미무장 상태: 잠금 신호 이하 2초 유지 시 자동 열림 무장
+        // 미무장 상태: 잠금 거리 이하 2초 유지 시 자동 열림 무장
         if (!st.autoUnlockArmed) {
             if (rssi <= st.lockRssiThreshold) {
                 if (armFarCondSinceMs == 0L) armFarCondSinceMs = now
-                val elapsed = now - armFarCondSinceMs
-                if (elapsed >= AUTO_ARM_FAR_HOLD_MS) {
+                if ((now - armFarCondSinceMs) >= AUTO_ARM_FAR_HOLD_MS) {
                     armFarCondSinceMs = 0L
+                    setManualDisarmed(false)
                     _uiState.update { it.copy(autoUnlockArmed = true) }
-                    updateHint("자동 열림 준비됨 ($srcLabel $rssi dBm)")
-                } else {
-                    updateHint("멀어짐 확인 중 (${elapsed / 1000 + 1}/2초)")
                 }
             } else {
                 armFarCondSinceMs = 0L
-                val need = rssi - st.lockRssiThreshold
-                updateHint(
-                    if (carState == CarState.LOCKED_IDLE) {
-                        "안전 대기 중 · 잠금선보다 ${need}dB 더 멀어지거나 [지금 준비]"
-                    } else {
-                        "열림 유지 중 · 잠금선까지 ${need}dB"
-                    }
-                )
             }
             if (carState == CarState.LOCKED_IDLE) return
         }
 
         // 자동 열림 판정
         if (carState == CarState.LOCKED_IDLE && st.autoUnlockArmed) {
-            if (rssi >= st.unlockRssiThreshold) {
+            if (rssi >= st.unlockRssiThreshold && cooldownOk) {
                 lockCondSinceMs = 0L
-                if (!cooldownOk) {
-                    val waitSec = ((AUTO_COOLDOWN_MS - (now - lastAutoActionMs)) / 1000L + 1L).coerceAtLeast(1L)
-                    updateHint("열림선 도달 · 재실행 대기 ${waitSec}초")
-                    return
-                }
                 if (unlockCondSinceMs == 0L) unlockCondSinceMs = now
-                val elapsed = now - unlockCondSinceMs
-                val targetMs = st.unlockHoldSec * 1000L
-                if (elapsed >= targetMs) {
+                if ((now - unlockCondSinceMs) >= st.unlockHoldSec * 1000L) {
                     unlockCondSinceMs = 0L
                     lastAutoActionMs = now
-                    updateHint("접근 감지 · 자동 열림 실행")
                     enqueueAction(PendingAction.Command(CarCommand.UNLOCK))
-                } else {
-                    val secDone = (elapsed / 1000L + 1L).coerceAtMost(st.unlockHoldSec.toLong())
-                    updateHint("열림선 도달 · ${secDone}/${st.unlockHoldSec}초")
                 }
             } else {
                 unlockCondSinceMs = 0L
-                val gap = st.unlockRssiThreshold - rssi
-                updateHint("열림 준비됨 · ${gap}dB 더 가까워지면 열림")
             }
             return
         }
 
         // 자동 잠금 판정
         if (carState == CarState.UNLOCKED_READY) {
-            if (rssi <= st.lockRssiThreshold) {
+            if (rssi <= st.lockRssiThreshold && cooldownOk) {
                 unlockCondSinceMs = 0L
-                if (!cooldownOk) {
-                    val waitSec = ((AUTO_COOLDOWN_MS - (now - lastAutoActionMs)) / 1000L + 1L).coerceAtLeast(1L)
-                    updateHint("잠금선 도달 · 재실행 대기 ${waitSec}초")
-                    return
-                }
                 if (lockCondSinceMs == 0L) lockCondSinceMs = now
-                val elapsed = now - lockCondSinceMs
-                val targetMs = st.lockHoldSec * 1000L
-                if (elapsed >= targetMs) {
+                if ((now - lockCondSinceMs) >= st.lockHoldSec * 1000L) {
                     lockCondSinceMs = 0L
                     lastAutoActionMs = now
-                    _uiState.update { it.copy(autoUnlockArmed = true) }
-                    updateHint("이탈 감지 · 자동 잠금 실행")
+                    setManualDisarmed(false)
+                    if (!st.autoUnlockArmed) {
+                        _uiState.update { it.copy(autoUnlockArmed = true) }
+                    }
                     enqueueAction(PendingAction.Command(CarCommand.LOCK))
-                } else {
-                    val secDone = (elapsed / 1000L + 1L).coerceAtMost(st.lockHoldSec.toLong())
-                    updateHint("잠금선 도달 · ${secDone}/${st.lockHoldSec}초")
                 }
             } else {
                 lockCondSinceMs = 0L
-                val gap = rssi - st.lockRssiThreshold
-                updateHint("열림 유지 중 · ${gap}dB 더 멀어지면 잠금")
             }
-        }
-    }
-
-    private fun updateHint(hint: String) {
-        if (_uiState.value.autoHint != hint) {
-            _uiState.update { it.copy(autoHint = hint) }
         }
     }
 
@@ -620,7 +740,7 @@ class CarBleManager(private val context: Context) {
             if (highPower) {
                 mainHandler.postDelayed(boostTimeoutRunnable, BOOST_SCAN_DURATION_MS)
             }
-        } catch (_: IllegalStateException) {
+        } catch (_: Exception) {
             _uiState.update { it.copy(scanning = false, statusText = "검색 실패") }
             scheduleRescan(5000L)
         }
@@ -636,10 +756,15 @@ class CarBleManager(private val context: Context) {
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         mainHandler.removeCallbacks(rssiPollRunnable)
         mainHandler.removeCallbacks(rescanRunnable)
+        mainHandler.removeCallbacks(ackTimeoutRunnable)
+        mainHandler.removeCallbacks(flushRetryRunnable)
         closeGattLocked()
         boardBackupSynced = false
+        initialSyncDone = false
+        readingChallenge = false
         latestChallenge = null
         waitingAck = false
+        pendingActions.clear()
         rssiSamples.clear()
         resetAutoTimers()
         _uiState.update {
@@ -661,7 +786,7 @@ class CarBleManager(private val context: Context) {
         if (!_uiState.value.scanning) return
         try {
             adapter?.bluetoothLeScanner?.stopScan(scanCallback)
-        } catch (_: IllegalStateException) {
+        } catch (_: Exception) {
             // 블루투스 OFF 중 무시
         }
         _uiState.update { it.copy(scanning = false) }
@@ -675,28 +800,20 @@ class CarBleManager(private val context: Context) {
         // 수동 잠금 / 전원 OFF / 근접 원격시동 직후에는 자동 열림 안전 대기
         if (cmd == CarCommand.LOCK || cmd == CarCommand.KEY_POWER_OFF) {
             resetAutoTimers()
-            lastAutoActionMs = System.currentTimeMillis()
+            lastAutoActionMs = SystemClock.elapsedRealtime()
+            setManualDisarmed(true)
             _uiState.update { it.copy(autoUnlockArmed = false) }
+        } else if (cmd == CarCommand.UNLOCK) {
+            setManualDisarmed(false)
         } else if (cmd == CarCommand.REMOTE_START) {
             val rssi = activeRssi(_uiState.value)
             if (rssi > _uiState.value.lockRssiThreshold) {
                 resetAutoTimers()
+                setManualDisarmed(true)
                 _uiState.update { it.copy(autoUnlockArmed = false) }
             }
         }
         enqueueAction(PendingAction.Command(cmd))
-    }
-
-    fun armAutoUnlockNow() {
-        resetAutoTimers()
-        lastAutoActionMs = 0L
-        _uiState.update {
-            it.copy(
-                autoUnlockArmed = true,
-                autoHint = "자동 열림 준비됨"
-            )
-        }
-        evaluateAppAutoKey()
     }
 
     fun saveSettings(
@@ -739,8 +856,6 @@ class CarBleManager(private val context: Context) {
             _uiState.update { it.copy(savingConfig = true) }
             pushBoardBackupPolicy(CarNokeyProtocol.VALET_KEEP)
             evaluateAppAutoKey()
-        } else {
-            updateHint(if (autoEnabled) "차량 연결 대기 중" else "수동 모드")
         }
     }
 
@@ -759,19 +874,24 @@ class CarBleManager(private val context: Context) {
 
     private fun enqueueAction(action: PendingAction) {
         pendingActions.addLast(action)
+        if (!initialSyncDone) return
         if (latestChallenge == null) {
-            val g = gatt
-            val c = challengeChar
-            if (g != null && c != null) g.readCharacteristic(c)
+            requestFreshChallenge()
         } else {
             flushActionQueue()
         }
     }
 
     private fun flushActionQueue() {
-        if (waitingAck) return
+        mainHandler.removeCallbacks(flushRetryRunnable)
+        if (!initialSyncDone || waitingAck || readingChallenge) return
         val action = pendingActions.pollFirst() ?: return
-        val challenge = latestChallenge ?: return
+        val challenge = latestChallenge
+        if (challenge == null) {
+            pendingActions.addFirst(action)
+            requestFreshChallenge()
+            return
+        }
         val g = gatt ?: return
 
         val (targetChar, payload, msg) = when (action) {
@@ -801,11 +921,9 @@ class CarBleManager(private val context: Context) {
             }
         }
 
-        waitingAck = true
-        latestChallenge = null
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeCharacteristic(targetChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeCharacteristic(targetChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
+                BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
             targetChar.value = payload
@@ -813,6 +931,27 @@ class CarBleManager(private val context: Context) {
             @Suppress("DEPRECATION")
             g.writeCharacteristic(targetChar)
         }
+
+        if (!started) {
+            // 직전 readRemoteRssi 등으로 GATT가 일시 Busy인 경우 Challenge를 보존하고 짧게 재시도
+            if (action.retries < MAX_WRITE_RETRIES) {
+                pendingActions.addFirst(action.withIncrementedRetry())
+                mainHandler.postDelayed(flushRetryRunnable, 120L)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        savingConfig = false,
+                        lastMessage = "전송 바쁨 · 다시 시도해 주세요"
+                    )
+                }
+            }
+            return
+        }
+
+        waitingAck = true
+        latestChallenge = null
+        mainHandler.removeCallbacks(ackTimeoutRunnable)
+        mainHandler.postDelayed(ackTimeoutRunnable, ACK_TIMEOUT_MS)
         _uiState.update { it.copy(lastMessage = msg) }
     }
 
@@ -821,6 +960,8 @@ class CarBleManager(private val context: Context) {
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         mainHandler.removeCallbacks(rescanRunnable)
         mainHandler.removeCallbacks(boostTimeoutRunnable)
+        mainHandler.removeCallbacks(ackTimeoutRunnable)
+        mainHandler.removeCallbacks(flushRetryRunnable)
         stopScan()
         closeGattLocked()
     }
@@ -833,6 +974,7 @@ class CarBleManager(private val context: Context) {
         private const val KEY_UNLOCK_HOLD_SEC = "unlock_hold_sec"
         private const val KEY_LOCK_HOLD_SEC = "lock_hold_sec"
         private const val KEY_USE_PHONE_RSSI = "use_phone_rssi"
+        private const val KEY_MANUAL_DISARMED = "manual_disarmed"
 
         const val APP_UNLOCK_MIN = -95
         const val APP_UNLOCK_MAX = -45
@@ -847,6 +989,10 @@ class CarBleManager(private val context: Context) {
 
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val BOOST_SCAN_DURATION_MS = 15_000L
+        private const val ACK_TIMEOUT_MS = 8_500L
+        private const val MAX_WRITE_RETRIES = 6
+        private const val INITIAL_REMOTE_ARM_WAIT_MS = 5_000L
+        private const val MANUAL_DISARM_CLEAR_DISCONNECT_MS = 10_000L
         private const val RSSI_POLL_AUTO_MS = 1_000L
         private const val RSSI_POLL_MANUAL_MS = 3_000L
         private const val AUTO_COOLDOWN_MS = 6_000L

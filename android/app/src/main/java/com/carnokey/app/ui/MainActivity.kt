@@ -6,9 +6,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -74,6 +77,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -126,6 +130,7 @@ private val CarDarkScheme = darkColorScheme(
 class MainActivity : ComponentActivity() {
 
     private var bleManagerState by mutableStateOf<CarBleManager?>(null)
+    private var batteryOptIgnored by mutableStateOf(true)
     private var serviceBound = false
 
     private val serviceConnection = object : ServiceConnection {
@@ -170,6 +175,7 @@ class MainActivity : ComponentActivity() {
 
                     CarNokeyScreen(
                         state = state,
+                        batteryOptIgnored = batteryOptIgnored,
                         onConnectClick = { manager?.reconnect() },
                         onSendCommand = { manager?.sendCommand(it) },
                         onSaveSettings = { auto, unlockRssi, lockRssi, unlockHoldSec, lockHoldSec ->
@@ -184,6 +190,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        batteryOptIgnored = pm?.isIgnoringBatteryOptimizations(packageName) ?: true
         bleManagerState?.boostScanIfDisconnected()
     }
 
@@ -220,6 +228,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun CarNokeyScreen(
     state: CarUiState,
+    batteryOptIgnored: Boolean,
     onConnectClick: () -> Unit,
     onSendCommand: (CarCommand) -> Unit,
     onSaveSettings: (
@@ -467,6 +476,7 @@ private fun CarNokeyScreen(
         ) {
             SettingsSheetContent(
                 state = state,
+                batteryOptIgnored = batteryOptIgnored,
                 onSendCommand = onSendCommand,
                 onSaveSettings = onSaveSettings,
                 onSetValetMinutes = onSetValetMinutes
@@ -612,6 +622,7 @@ private fun HoldToStartBar(
 @Composable
 private fun SettingsSheetContent(
     state: CarUiState,
+    batteryOptIgnored: Boolean,
     onSendCommand: (CarCommand) -> Unit,
     onSaveSettings: (
         autoEnabled: Boolean,
@@ -623,6 +634,7 @@ private fun SettingsSheetContent(
     onSetValetMinutes: (Int) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
+    val context = LocalContext.current
     var draftAuto by remember { mutableStateOf(state.autoKeyEnabled) }
     var draftUnlock by remember { mutableFloatStateOf(state.unlockRssiThreshold.toFloat()) }
     var draftLock by remember { mutableFloatStateOf(state.lockRssiThreshold.toFloat()) }
@@ -721,6 +733,26 @@ private fun SettingsSheetContent(
                     uncheckedTrackColor = CarColors.Control,
                     uncheckedBorderColor = CarColors.Hairline
                 )
+            )
+        }
+
+        if (!batteryOptIgnored) {
+            SmallChipButton(
+                text = "백그라운드 절전 제외 설정 (권장)",
+                enabled = true,
+                highlighted = true,
+                onClick = {
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        context.startActivity(intent)
+                    } catch (_: Exception) {
+                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
             )
         }
 
@@ -1037,8 +1069,12 @@ private fun SmallChipButton(
                 fontSize = 12.sp,
                 maxLines = 1,
                 softWrap = false,
-                color = if (enabled) CarColors.TextSecondary else CarColors.TextMuted,
-                fontWeight = FontWeight.Medium
+                color = when {
+                    !enabled -> CarColors.TextMuted
+                    highlighted -> CarColors.TextPrimary
+                    else -> CarColors.TextSecondary
+                },
+                fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium
             )
         }
     }

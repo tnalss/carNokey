@@ -38,7 +38,7 @@ npm run test:crypto
 
 ```powershell
 Set-Location c:\workspace\carNokey\zepp-watch
-npm run preview
+npm run qr
 ```
 
 5. 스마트폰 Zepp 앱 개발자 모드의 **`스캔(Scan)`** 버튼으로 터미널의 QR 코드를 찍으면 어메이즈핏 빕 6 시계에 **`셀토스 키 (Seltos Key)`** 앱이 즉시 설치됩니다. 설치가 끝나면 터미널에서 `Ctrl + C`로 로컬 서버를 닫으면 됩니다.

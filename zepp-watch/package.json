@@ -5,8 +5,8 @@
   "private": true,
   "scripts": {
     "build": "zeus build",
+    "qr": "node scripts/local_qr.cjs",
     "preview": "zeus preview --local --target pamir",
-    "preview:cloud": "zeus preview --target pamir",
     "test:crypto": "node scripts/verify_crypto.mjs"
   },
   "devDependencies": {

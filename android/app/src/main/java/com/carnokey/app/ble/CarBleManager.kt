@@ -103,6 +103,7 @@ class CarBleManager(private val context: Context) {
     private var initialSyncDone = false
     private var readingChallenge = false
     private var waitingAck = false
+    private var manualBoostActive = false
     private var warmupTargetCmd: CarCommand? = null
     private var warmupTimerScheduled = false
 
@@ -162,13 +163,13 @@ class CarBleManager(private val context: Context) {
         override fun run() {
             val activeGatt = gatt
             if (activeGatt != null && _uiState.value.connected) {
+                evaluateAppAutoKey()
                 // 초기 Read, 키 전원 예열, 명령/설정 Write 응답 대기 중에는 GATT 충돌을 피하기 위해 RSSI 요청을 건너뜀
                 if (initialSyncDone && !waitingAck && !readingChallenge &&
                     warmupTargetCmd == null && pendingActions.isEmpty()
                 ) {
                     activeGatt.readRemoteRssi()
                 }
-                evaluateAppAutoKey()
                 val nextDelay = if (_uiState.value.autoKeyEnabled) RSSI_POLL_AUTO_MS else RSSI_POLL_MANUAL_MS
                 mainHandler.postDelayed(this, nextDelay)
             }
@@ -177,12 +178,20 @@ class CarBleManager(private val context: Context) {
 
     private val rescanRunnable = Runnable {
         if (!_uiState.value.connected && gatt == null) {
-            startScan(forceRestart = true)
+            startScan(forceRestart = true, highPower = false)
         }
     }
 
     private val boostTimeoutRunnable = Runnable {
+        manualBoostActive = false
         if (!_uiState.value.connected && _uiState.value.scanning) {
+            startScan(forceRestart = true, highPower = false)
+        }
+    }
+
+    // 삼성 One UI의 5분(300,000ms) 연속 스캔 타임아웃/스로틀링을 피하기 위해 4분마다 가볍게 스캔 갱신
+    private val scanRefreshRunnable = Runnable {
+        if (!_uiState.value.connected && gatt == null && _uiState.value.scanning && !manualBoostActive) {
             startScan(forceRestart = true, highPower = false)
         }
     }
@@ -238,8 +247,16 @@ class CarBleManager(private val context: Context) {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             mainHandler.post {
                 if (_uiState.value.connected || gatt != null) return@post
+                val st = _uiState.value
+                val minAutoConnectRssi = (minOf(st.unlockRssiThreshold, st.lockRssiThreshold) - 2)
+                    .coerceIn(MIN_AUTO_CONNECT_FLOOR_DBM, MIN_AUTO_CONNECT_CEIL_DBM)
+                // 앱을 직접 연 수동 부스트가 아닐 때는 집 안/극원거리 미약 신호(-94dBm 등) 연결 시도를 무시해 배터리 절약 및 접근 병목 방지
+                if (!manualBoostActive && result.rssi < minAutoConnectRssi) {
+                    return@post
+                }
                 mainHandler.removeCallbacks(rescanRunnable)
                 mainHandler.removeCallbacks(boostTimeoutRunnable)
+                mainHandler.removeCallbacks(scanRefreshRunnable)
                 stopScan()
                 closeGattLocked()
                 _uiState.update { it.copy(statusText = "연결 중") }
@@ -787,8 +804,10 @@ class CarBleManager(private val context: Context) {
     fun startScan(forceRestart: Boolean = false, highPower: Boolean = false) {
         mainHandler.removeCallbacks(rescanRunnable)
         mainHandler.removeCallbacks(boostTimeoutRunnable)
+        mainHandler.removeCallbacks(scanRefreshRunnable)
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null) {
+            manualBoostActive = false
             _uiState.update { it.copy(scanning = false, statusText = "블루투스 꺼짐") }
             scheduleRescan(5000L)
             return
@@ -798,16 +817,18 @@ class CarBleManager(private val context: Context) {
             stopScan()
         }
 
+        manualBoostActive = highPower
         val filter = ScanFilter.Builder()
             .setServiceUuid(ParcelUuid(CarNokeyProtocol.SERVICE_UUID))
             .build()
-        val scanMode = if (highPower) {
-            ScanSettings.SCAN_MODE_LOW_LATENCY
-        } else {
-            ScanSettings.SCAN_MODE_LOW_POWER
+        val scanMode = when {
+            highPower -> ScanSettings.SCAN_MODE_LOW_LATENCY
+            _uiState.value.autoKeyEnabled -> ScanSettings.SCAN_MODE_BALANCED
+            else -> ScanSettings.SCAN_MODE_LOW_POWER
         }
         val settings = ScanSettings.Builder()
             .setScanMode(scanMode)
+            .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
             .build()
 
         _uiState.update { it.copy(scanning = true, statusText = "검색 중") }
@@ -815,8 +836,11 @@ class CarBleManager(private val context: Context) {
             scanner.startScan(listOf(filter), settings, scanCallback)
             if (highPower) {
                 mainHandler.postDelayed(boostTimeoutRunnable, BOOST_SCAN_DURATION_MS)
+            } else if (_uiState.value.autoKeyEnabled) {
+                mainHandler.postDelayed(scanRefreshRunnable, SCAN_REFRESH_INTERVAL_MS)
             }
         } catch (_: Exception) {
+            manualBoostActive = false
             _uiState.update { it.copy(scanning = false, statusText = "검색 실패") }
             scheduleRescan(5000L)
         }
@@ -860,6 +884,8 @@ class CarBleManager(private val context: Context) {
 
     fun stopScan() {
         mainHandler.removeCallbacks(boostTimeoutRunnable)
+        mainHandler.removeCallbacks(scanRefreshRunnable)
+        manualBoostActive = false
         if (!_uiState.value.scanning) return
         try {
             adapter?.bluetoothLeScanner?.stopScan(scanCallback)
@@ -933,6 +959,8 @@ class CarBleManager(private val context: Context) {
             _uiState.update { it.copy(savingConfig = true) }
             pushBoardBackupPolicy(CarNokeyProtocol.VALET_KEEP)
             evaluateAppAutoKey()
+        } else if (!_uiState.value.connected && gatt == null) {
+            startScan(forceRestart = true, highPower = false)
         }
     }
 
@@ -1038,6 +1066,7 @@ class CarBleManager(private val context: Context) {
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         mainHandler.removeCallbacks(rescanRunnable)
         mainHandler.removeCallbacks(boostTimeoutRunnable)
+        mainHandler.removeCallbacks(scanRefreshRunnable)
         mainHandler.removeCallbacks(ackTimeoutRunnable)
         mainHandler.removeCallbacks(flushRetryRunnable)
         stopScan()
@@ -1067,6 +1096,9 @@ class CarBleManager(private val context: Context) {
 
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val BOOST_SCAN_DURATION_MS = 15_000L
+        private const val SCAN_REFRESH_INTERVAL_MS = 240_000L
+        private const val MIN_AUTO_CONNECT_FLOOR_DBM = -95
+        private const val MIN_AUTO_CONNECT_CEIL_DBM = -88
         private const val ACK_TIMEOUT_MS = 8_500L
         private const val KEY_COLD_BOOT_DELAY_MS = 900L
         private const val MAX_WRITE_RETRIES = 6

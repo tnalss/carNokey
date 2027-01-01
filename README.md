@@ -16,7 +16,7 @@
 | **전원 공급** | **실전:** 실내 퓨즈박스 `예비전원(B+) 10A` (또는 `도어잠금 20A`) 상시 12V + 인라인 퓨즈 + 구형 시거잭 5V 분해 USB (`USB-A to C`)<br>**대안:** AA 2구 리튬 건전지(3.0V) 무배선 구동 |
 | **보안 프로토콜** | 일회용 Nonce(16B) + 단조 증가 카운터 + `HMAC-SHA256` (16바이트 절단) |
 | **자동 열림·잠금 & 안전장치** | `0005 Config GATT` 기반 앱 내 실시간 RSSI 거리 튜닝 + 보드 Flash 영구 저장<br>발렛 유지 타이머(10/30/60분), 부팅·수동잠금·근접 원격시동 직후 **자동 열림 안전 무장(`armed`)** 가드<br>기본값: `-65dBm` 2초 유지 시 열림 / `-85dBm` 10초 유지(끊김 25초 유예) 시 잠금 |
-| **안드로이드 앱** | Kotlin + Jetpack Compose 다크 스튜디오 UI, 스노우 화이트 펄 히어로(무지 번호판 공용본 + `debug` 오버라이드 커스텀 가능)<br>셀토스 정면 Adaptive/단색 테마 아이콘, 상태표시줄 SUV 실루엣 아이콘, 간결한 상시 알림(`Seltos` / `키 켜짐`·`키 연결됨`)<br>`Hold-to-Start`(1.2초), 설정 바텀시트(거리 튜닝·발렛·장치 진단)<br>백그라운드 `SCAN_MODE_LOW_POWER` + 앱 열기/탭 시 **15초 `LOW_LATENCY` 부스트 자동 복귀** (RSSI 폴링 2초) |
+| **안드로이드 앱** | Kotlin + Jetpack Compose 다크 스튜디오 UI, 스노우 화이트 펄 히어로(무지 번호판 공용본 + `debug` 오버라이드 커스텀 가능)<br>셀토스 정면 Adaptive/단색 테마 아이콘, 상태표시줄 SUV 실루엣 아이콘, 간결한 상시 알림(`Seltos` / `키 켜짐`·`키 연결됨`)<br>`Hold-to-Start`(1.2초), 설정 바텀시트(거리 튜닝·발렛·장치 진단)<br>백그라운드 `SCAN_MODE_BALANCED`(원거리 미약 신호 필터 + 4분 갱신) + 앱 열기/탭 시 **15초 `LOW_LATENCY` 부스트 자동 복귀** |
 
 ---
 
@@ -73,7 +73,7 @@ carNokey/
             │   └── mipmap-anydpi-v26/              # ic_launcher / ic_launcher_round
             └── java/com/carnokey/app/
                 ├── protocol/CarNokeyProtocol.kt    # UUID(0001~0005), 패킷 인코딩/디코딩, HMAC 서명
-                ├── ble/CarBleManager.kt            # LOW_POWER+15초 부스트 스캔, 즉시 재연결, Config 큐
+                ├── ble/CarBleManager.kt            # BALANCED+15초 부스트 스캔, 원거리 오연결 차단, 0.9초 예열 큐
                 ├── service/AutoKeyForegroundService.kt # 백그라운드 BLE 유지 및 간결한 알림(Seltos / 키 켜짐)
                 └── ui/
                     ├── CarIcons.kt                 # 24dp 통일 커스텀 라인 아이콘
@@ -161,7 +161,7 @@ adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 - [x] `P0.13` 전원 ON/OFF 극성 검증 완료 (`장치 진단 → 전원 ON` 시 리모컨 물리 버튼 작동 확인)
 - [x] `0005 Config GATT` 가변 길이 수정 + Flash 영구 저장 + 발렛 유지 타이머 + 자동 열림 안전 무장(`armed`) 구현·플래시·BLE 실연결 검증
 - [x] 안드로이드 앱 스노우 화이트 펄 다크 UI 전면 리디자인, 정면 셀토스 Adaptive/단색 테마 아이콘, 상태표시줄 SUV 아이콘, 간결한 알림(`Seltos / 키 켜짐`)
-- [x] 백그라운드 `SCAN_MODE_LOW_POWER` + 앱 열기/탭 시 15초 `LOW_LATENCY` 부스트 자동 복귀 최적화 및 무선 디버깅 설치 완료
+- [x] 백그라운드 `SCAN_MODE_BALANCED`(원거리 오연결 필터 + 4분 주기 갱신) + 앱 열기/탭 시 15초 `LOW_LATENCY` 부스트 자동 복귀 최적화 및 무선 디버깅 설치 완료
 - [x] 퓨즈박스 상시전원(`예비전원(B+)` / `도어잠금`) 실차 장착 및 콜드 부팅 `0.9초` 전원 예열 적용 완료
 
 ---

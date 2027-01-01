@@ -150,7 +150,13 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        if (results.values.all { it }) {
+        val coreGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            results[Manifest.permission.BLUETOOTH_SCAN] == true &&
+                results[Manifest.permission.BLUETOOTH_CONNECT] == true
+        } else {
+            results[Manifest.permission.ACCESS_FINE_LOCATION] == true
+        }
+        if (coreGranted) {
             startAndBindService()
         }
     }
@@ -208,6 +214,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             perms.add(Manifest.permission.BLUETOOTH_SCAN)
             perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
         } else {
             perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
         }

@@ -15,6 +15,12 @@ android/.idea/
 # 비밀키(PSK) 파일 — 절대 Git에 커밋하지 마세요!
 firmware/include/secrets.h
 android/app/src/main/java/com/carnokey/app/protocol/Secrets.kt
+zepp-watch/utils/secrets.js
+
+# Zepp OS 워치 미니앱 빌드 산출물 및 의존성
+zepp-watch/node_modules/
+zepp-watch/dist/
+zepp-watch/.zeus/
 
 # PSK가 포함될 수 있는 빌드 바이너리 전역 제외
 *.apk
@@ -24,6 +30,7 @@ android/app/src/main/java/com/carnokey/app/protocol/Secrets.kt
 *.bin
 *.elf
 *.zip
+*.zab
 
 # 실물 스마트키 PCB 사진(제조 QR코드 포함) 퍼블릭 제외
 hardware/solder_guide.png

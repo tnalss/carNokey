@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import com.carnokey.app.R
 import com.carnokey.app.ble.CarBleManager
 import com.carnokey.app.ble.CarUiState
+import com.carnokey.app.ble.WatchRelayServer
 import com.carnokey.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,12 +35,14 @@ class AutoKeyForegroundService : Service() {
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var bleManager: CarBleManager
+    private lateinit var watchRelayServer: WatchRelayServer
     private var lastNotifText: Pair<String, String>? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         bleManager = CarBleManager(this)
+        watchRelayServer = WatchRelayServer(this, bleManager)
         val initialState = bleManager.uiState.value
         lastNotifText = formatNotificationText(initialState)
         try {
@@ -52,6 +55,7 @@ class AutoKeyForegroundService : Service() {
 
         serviceScope.launch {
             bleManager.uiState.collectLatest { state ->
+                watchRelayServer.syncWithCarState(state)
                 val text = formatNotificationText(state)
                 if (text != lastNotifText) {
                     lastNotifText = text
@@ -73,6 +77,9 @@ class AutoKeyForegroundService : Service() {
 
     override fun onDestroy() {
         serviceScope.cancel()
+        if (::watchRelayServer.isInitialized) {
+            watchRelayServer.stop()
+        }
         if (::bleManager.isInitialized) {
             bleManager.close()
         }

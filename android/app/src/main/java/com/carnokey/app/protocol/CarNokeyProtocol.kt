@@ -2,6 +2,7 @@ package com.carnokey.app.protocol
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -14,6 +15,9 @@ object CarNokeyProtocol {
     const val DEVICE_NAME = "CarNokey-Seltos"
 
     val SERVICE_UUID: UUID = UUID.fromString("7a9c0001-4e3b-4c9a-9f12-8b7d6e5a4c00")
+    val RELAY_SERVICE_UUID: UUID = UUID.fromString("7a9c1001-4e3b-4c9a-9f12-8b7d6e5a4c00")
+    val RELAY_SCAN_DATA_UUID: UUID = UUID.fromString("0000c9a1-0000-1000-8000-00805f9b34fb")
+    val RELAY_SCAN_MAGIC: ByteArray = byteArrayOf(0x43, 0x4E, 0x4B, 0x31) // "CNK1"
     val CHALLENGE_UUID: UUID = UUID.fromString("7a9c0002-4e3b-4c9a-9f12-8b7d6e5a4c00")
     val COMMAND_UUID: UUID = UUID.fromString("7a9c0003-4e3b-4c9a-9f12-8b7d6e5a4c00")
     val STATUS_UUID: UUID = UUID.fromString("7a9c0004-4e3b-4c9a-9f12-8b7d6e5a4c00")
@@ -241,5 +245,82 @@ object CarNokeyProtocol {
             .putInt(counterInt)
             .put(fullMac, 0, HMAC_TRUNC_LEN)
             .array()
+    }
+
+    fun encodeChallenge(nonce: ByteArray, nextCounter: Long): ByteArray {
+        require(nonce.size == NONCE_LEN) { "Nonce는 16바이트여야 합니다." }
+        return ByteBuffer.allocate(CHALLENGE_PACKET_LEN)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .put(nonce)
+            .putInt(nextCounter.toInt())
+            .array()
+    }
+
+    fun encodeStatus(
+        status: StatusPacket?,
+        lastCmdOverride: Int? = null,
+        lastResultOverride: CommandResult? = null
+    ): ByteArray {
+        val stateByte = (status?.state?.code ?: CarState.LOCKED_IDLE.code).toByte()
+        val pwrByte: Byte = if (status?.keyPowerOn == true) 1 else 0
+        val battShort = (status?.batteryMv ?: 3300).coerceIn(0, 65535).toShort()
+        val rssiByte = (status?.rssiAvg ?: -127).coerceIn(-127, 20).toByte()
+        val cmdByte = ((lastCmdOverride ?: status?.lastCmd ?: 0) and 0xFF).toByte()
+        val resByte = ((lastResultOverride?.code ?: status?.lastResult?.code ?: CommandResult.OK.code) and 0xFF).toByte()
+        val flagsByte = ((status?.flags ?: 0) and 0xFF).toByte()
+
+        return ByteBuffer.allocate(STATUS_PACKET_LEN)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .put(stateByte)
+            .put(pwrByte)
+            .putShort(battShort)
+            .put(rssiByte)
+            .put(cmdByte)
+            .put(resByte)
+            .put(flagsByte)
+            .array()
+    }
+
+    /**
+     * 시계(Watch)로부터 수신한 21바이트 서명 명령 패킷을 상수 시간 HMAC-SHA256으로 검증합니다.
+     */
+    fun verifySignedCommand(
+        psk: ByteArray,
+        currentNonce: ByteArray,
+        nextCounter: Long,
+        packet: ByteArray
+    ): Pair<CarCommand?, CommandResult> {
+        if (psk.size != 32 || currentNonce.size != NONCE_LEN || packet.size != COMMAND_PACKET_LEN) {
+            return null to CommandResult.AUTH_FAIL
+        }
+        val cmdCode = packet[0].toInt() and 0xFF
+        val recvCounter = ByteBuffer.wrap(packet, 1, 4)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .int
+            .toLong() and 0xFFFF_FFFFL
+
+        if (recvCounter < nextCounter) {
+            return CarCommand.fromCode(cmdCode) to CommandResult.REPLAY
+        }
+
+        val authMsg = ByteBuffer.allocate(NONCE_LEN + 1 + 4)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .put(currentNonce)
+            .put(packet[0])
+            .putInt(recvCounter.toInt())
+            .array()
+
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(psk, "HmacSHA256"))
+        val expectedTrunc = mac.doFinal(authMsg).copyOfRange(0, HMAC_TRUNC_LEN)
+        val recvTrunc = packet.copyOfRange(5, 5 + HMAC_TRUNC_LEN)
+
+        if (!MessageDigest.isEqual(expectedTrunc, recvTrunc)) {
+            return CarCommand.fromCode(cmdCode) to CommandResult.AUTH_FAIL
+        }
+
+        val parsedCmd = CarCommand.fromCode(cmdCode)
+            ?: return null to CommandResult.UNKNOWN_CMD
+        return parsedCmd to CommandResult.OK
     }
 }

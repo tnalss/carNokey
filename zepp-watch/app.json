@@ -5,21 +5,22 @@
     "appName": "Seltos Key",
     "appType": "app",
     "version": {
-      "code": 1,
-      "name": "1.0.0"
+      "code": 2,
+      "name": "1.0.1"
     },
     "icon": "icon.png",
     "vender": "CarNokey",
     "description": "Kia Seltos Dual-Mode BLE Digital Key (Phone Relay + Direct Vehicle)"
   },
   "permissions": [
-    "data:os.device.info"
+    "data:os.device.info",
+    "device:os.ble"
   ],
   "runtime": {
     "apiVersion": {
       "compatible": "3.0.0",
-      "target": "4.0.0",
-      "minVersion": "3.0"
+      "target": "4.2.0",
+      "minVersion": "3.0.0"
     }
   },
   "targets": {

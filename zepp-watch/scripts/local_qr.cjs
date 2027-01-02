@@ -55,7 +55,8 @@ async function main() {
 
   const zabFileName = await buildSupportV3Config(rootDir, BuildMode.PREVIEW, {
     sources: bip6Sources,
-    renameWithAppId: appJson.app.appId
+    renameWithAppId: appJson.app.appId,
+    js2bin: false
   })
 
   if (!zabFileName) {
